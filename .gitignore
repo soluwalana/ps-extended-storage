@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+*.img
+*.bin
+*.key
+*.bmap
