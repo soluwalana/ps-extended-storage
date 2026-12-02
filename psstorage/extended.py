@@ -1,5 +1,6 @@
 """Read-only extended storage header and UFS2 geometry inspection."""
 import hmac
+import os
 import struct
 from getpass import getpass
 from .ufs import MAGIC, SB_OFFSET, MAGIC_OFFSET
@@ -17,10 +18,15 @@ def decrypt_sector(key, ciphertext, sector):
 
 
 def read_master():
+
     try:
-        key = bytes.fromhex(getpass('Extended storage master key (data then tweak, hex): '))
+        if os.getenv("PS_DRIVE_KEY"):
+            key = bytes.fromhex(os.environ["PS_DRIVE_KEY"])
+        else:
+            key = bytes.fromhex(getpass('Extended storage master key (data then tweak, hex): '))
     except ValueError:
         raise ValueError('expected a 32-byte hexadecimal key') from None
+
     if len(key) != 32:
         raise ValueError('expected a 32-byte hexadecimal key')
     return key
