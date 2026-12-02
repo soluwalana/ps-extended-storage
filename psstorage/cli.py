@@ -1,6 +1,7 @@
 import argparse
 import json
 import math
+import sys
 from collections import Counter
 from .block import RawReader, SliceReader
 from .ufs import probe
@@ -10,7 +11,47 @@ def number(s):
     if n < 0: raise argparse.ArgumentTypeError('must be nonnegative')
     return n
 
+def management(argv):
+    from . import mount as manager
+    from .extended import derive, inspect, read_master
+    p = argparse.ArgumentParser(description='Read-only PlayStation extended storage')
+    sub = p.add_subparsers(dest='command', required=True)
+    a = sub.add_parser('info', help='validate encrypted header and show UFS2 geometry')
+    a.add_argument('source')
+    a = sub.add_parser('mount', help='mount an image or block device read-only')
+    a.add_argument('source'); a.add_argument('target')
+    a.add_argument('--fuse-bin', help='path to upstream fuse-ufs binary')
+    a.add_argument('--allow-other', action='store_true', help='allow other users subject to original permissions')
+    sub.add_parser('status', help='list managed mounts')
+    a = sub.add_parser('umount', aliases=['unmount'], help='release managed mount and backing devices')
+    a.add_argument('target')
+    args = p.parse_args(argv)
+    try:
+        if args.command == 'info':
+            with RawReader(args.source) as r:
+                result = inspect(r, derive(r, read_master()))
+        elif args.command == 'mount':
+            result = manager.mount(args.source, args.target, args.fuse_bin, args.allow_other)
+        elif args.command == 'status':
+            result = manager.status()
+        else:
+            manager.unmount(args.target)
+            result = {'unmounted': args.target}
+        print(json.dumps(result, indent=2))
+    except (OSError, ValueError, EOFError, RuntimeError, ImportError) as e:
+        p.exit(1, f'error: {e}\n')
+    except KeyboardInterrupt:
+        p.exit(130, 'interrupted\n')
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount'):
+        return management(sys.argv[1:])
+    if len(sys.argv) == 1 or sys.argv[1] in ('-h', '--help'):
+        print('Management: psstorage {info,mount,status,umount} --help')
+        print('Diagnostics: psstorage SOURCE {probe,sample} --help')
+        if len(sys.argv) == 1:
+            return
     p = argparse.ArgumentParser(description='Read-only PlayStation storage research tools')
     p.add_argument('source')
     sub = p.add_subparsers(dest='command', required=True)

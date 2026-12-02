@@ -1,0 +1,106 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch, call
+from psstorage import mount
+
+class CleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / 'state.json'
+        self.state = {'source':'/image', 'target':'/target', 'loop':'/dev/loop7',
+                      'mapped':True, 'name':'psstorage-test', 'mount_id':'99'}
+        mount.save(self.path, self.state)
+
+    def test_reverse_order(self):
+        with patch.object(mount, 'mounted', side_effect=[{'id':'99'},None]), \
+             patch.object(mount, 'run') as run, \
+             patch.object(mount.os.path, 'exists', return_value=True), \
+             patch.object(mount, 'loop_info', return_value={'back-file':'/image'}):
+            mount.cleanup(self.path, self.state)
+        self.assertEqual(run.call_args_list, [call('umount','--','/target'),
+            call('cryptsetup','close','psstorage-test'), call('losetup','--detach','/dev/loop7')])
+        self.assertFalse(self.path.exists())
+
+    def test_foreign_mount(self):
+        with patch.object(mount, 'mounted', return_value={'id':'100'}), \
+             patch.object(mount, 'run') as run:
+            with self.assertRaisesRegex(RuntimeError, 'unrecognized mount'):
+                mount.cleanup(self.path, self.state)
+            run.assert_not_called()
+        self.assertTrue(self.path.exists())
+
+    def test_busy_mount(self):
+        with patch.object(mount, 'mounted', return_value={'id':'99'}), \
+             patch.object(mount, 'run', side_effect=RuntimeError('busy')) as run:
+            with self.assertRaisesRegex(RuntimeError, 'busy'):
+                mount.cleanup(self.path, self.state)
+            run.assert_called_once_with('umount','--','/target')
+        self.assertTrue(self.path.exists())
+
+    def test_loop_changed(self):
+        with patch.object(mount, 'mounted', return_value=None), \
+             patch.object(mount, 'run') as run, \
+             patch.object(mount.os.path, 'exists', return_value=False), \
+             patch.object(mount, 'loop_info', return_value={'back-file':'/other'}):
+            with self.assertRaisesRegex(RuntimeError, 'backing path changed'):
+                mount.cleanup(self.path, self.state)
+            run.assert_not_called()
+        self.assertTrue(self.path.exists())
+
+class LifecycleTests(unittest.TestCase):
+    def test_mount_and_rollback(self):
+        from contextlib import nullcontext, ExitStack
+        from unittest.mock import MagicMock
+        from psstorage.ufs import MAGIC
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                source = base / 'image'
+                source.touch()
+                target = base / 'target'
+                target.mkdir()
+                state_dir = base / 'state'
+                state_dir.mkdir()
+                reader = MagicMock()
+                reader.__enter__.return_value.read_at.return_value = MAGIC.to_bytes(4, 'little')
+                child = MagicMock()
+                child.poll.return_value = None
+                commands = []
+                def run(*args, data=None):
+                    commands.append((args, data))
+                    if args[0] == 'losetup' and '--find' in args:
+                        return '/dev/loop7'
+                    if args[:2] == ('cryptsetup', 'open') and fail:
+                        raise RuntimeError('simulated mapping failure')
+                    return ''
+                info = {'id':'99','source':'fusefs','type':'fuse.ufs','options':['ro']}
+                with ExitStack() as stack:
+                    for name, kw in {
+                        'STATE': {'new':state_dir},
+                        'locked': {'side_effect':lambda:nullcontext()},
+                        'RawReader': {'return_value':reader},
+                        'read_master': {'return_value':b'master'},
+                        'derive': {'return_value':b'key'},
+                        'inspect': {'return_value':{}},
+                        'mounted': {'side_effect':[None,None] if fail else [None,info]},
+                        'run': {'side_effect':run},
+                        'loop_info': {'return_value':{'back-file':str(source)}},
+                    }.items():
+                        stack.enter_context(patch.object(mount, name, **kw))
+                    stack.enter_context(patch.object(mount.shutil, 'which', side_effect=lambda x:x))
+                    popen = stack.enter_context(patch.object(mount.subprocess, 'Popen', return_value=child))
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, 'simulated mapping failure'):
+                            mount.mount(str(source), str(target), '/fuse')
+                        self.assertEqual(commands[-1][0], ('losetup','--detach','/dev/loop7'))
+                        self.assertFalse(list(state_dir.glob('*.json')))
+                        popen.assert_not_called()
+                    else:
+                        state = mount.mount(str(source), str(target), '/fuse')
+                        self.assertEqual(state['mount_id'], '99')
+                        self.assertEqual(len(list(state_dir.glob('*.json'))), 1)
+                        self.assertIn('--readonly', commands[1][0])
+                        self.assertEqual(commands[1][1], b'key')
+                        self.assertIn('ro,nodev,nosuid,noexec', popen.call_args.args[0])
