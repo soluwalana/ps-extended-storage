@@ -14,13 +14,15 @@ def number(s):
 def management(argv):
     from . import mount as manager
     from .extended import derive, inspect, read_master
-    p = argparse.ArgumentParser(description='Read-only PlayStation extended storage')
+    p = argparse.ArgumentParser(description='PlayStation extended storage (read-only by default)')
     sub = p.add_subparsers(dest='command', required=True)
     a = sub.add_parser('info', help='validate encrypted header and show UFS2 geometry')
     a.add_argument('source')
-    a = sub.add_parser('mount', help='mount an image or block device read-only')
+    a = sub.add_parser('mount', help='mount an image or block device (read-only by default)')
     a.add_argument('source'); a.add_argument('target')
     a.add_argument('--fuse-bin', help='path to upstream fuse-ufs binary')
+    a.add_argument('--rw', '--read-write', dest='read_write', action='store_true',
+                   help='EXPERIMENTAL: permit writes to a disposable image only')
     a.add_argument('--allow-other', action='store_true', help='allow other users subject to original permissions')
     sub.add_parser('status', help='list managed mounts')
     a = sub.add_parser('umount', aliases=['unmount'], help='release managed mount and backing devices')
@@ -31,7 +33,11 @@ def management(argv):
             with RawReader(args.source) as r:
                 result = inspect(r, derive(r, read_master()))
         elif args.command == 'mount':
-            result = manager.mount(args.source, args.target, args.fuse_bin, args.allow_other)
+            if args.read_write:
+                print('WARNING: experimental UFS writes can corrupt the image; use a disposable clone.',
+                      file=sys.stderr)
+            result = manager.mount(args.source, args.target, args.fuse_bin, args.allow_other,
+                                   read_write=args.read_write)
         elif args.command == 'status':
             result = manager.status()
         else:

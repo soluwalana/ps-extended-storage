@@ -54,8 +54,8 @@ class LifecycleTests(unittest.TestCase):
         from contextlib import nullcontext, ExitStack
         from unittest.mock import MagicMock
         from psstorage.ufs import MAGIC
-        for fail in (False, True):
-            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as tmp:
+        for rw, fail in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(rw=rw, fail=fail), tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp)
                 source = base / 'image'
                 source.touch()
@@ -75,7 +75,7 @@ class LifecycleTests(unittest.TestCase):
                     if args[:2] == ('cryptsetup', 'open') and fail:
                         raise RuntimeError('simulated mapping failure')
                     return ''
-                info = {'id':'99','source':'fusefs','type':'fuse.ufs','options':['ro']}
+                info = {'id':'99','source':'fusefs','type':'fuse.ufs','options':['rw' if rw else 'ro']}
                 with ExitStack() as stack:
                     for name, kw in {
                         'STATE': {'new':state_dir},
@@ -93,14 +93,57 @@ class LifecycleTests(unittest.TestCase):
                     popen = stack.enter_context(patch.object(mount.subprocess, 'Popen', return_value=child))
                     if fail:
                         with self.assertRaisesRegex(RuntimeError, 'simulated mapping failure'):
-                            mount.mount(str(source), str(target), '/fuse')
+                            mount.mount(str(source), str(target), '/fuse', read_write=rw)
                         self.assertEqual(commands[-1][0], ('losetup','--detach','/dev/loop7'))
                         self.assertFalse(list(state_dir.glob('*.json')))
                         popen.assert_not_called()
                     else:
-                        state = mount.mount(str(source), str(target), '/fuse')
+                        state = mount.mount(str(source), str(target), '/fuse', read_write=rw)
                         self.assertEqual(state['mount_id'], '99')
                         self.assertEqual(len(list(state_dir.glob('*.json'))), 1)
-                        self.assertIn('--readonly', commands[1][0])
-                        self.assertEqual(commands[1][1], b'key')
-                        self.assertIn('ro,nodev,nosuid,noexec', popen.call_args.args[0])
+                        self.assertEqual(state['read_write'], rw)
+                        loop_cmd = next(args for args, _ in commands if '--find' in args)
+                        crypt_cmd, key = next((args, data) for args, data in commands if args[:2] == ('cryptsetup', 'open'))
+                        self.assertEqual('--read-only' in loop_cmd, not rw)
+                        self.assertEqual('--readonly' in crypt_cmd, not rw)
+                        self.assertEqual(key, b'key')
+                        self.assertIn(('rw' if rw else 'ro') + ',nodev,nosuid,noexec', popen.call_args.args[0])
+
+
+class WriteGuardTests(unittest.TestCase):
+    def test_reject_unsafe_sources(self):
+        from contextlib import nullcontext
+        for kind, message in [('directory', 'regular disk image'),
+                              ('protected', 'no write permission'),
+                              ('attached', 'already has a loop device')]:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                source, target, state = (base / n for n in ('source', 'target', 'state'))
+                target.mkdir()
+                state.mkdir()
+                if kind == 'directory':
+                    source.mkdir()
+                else:
+                    source.touch()
+                    source.chmod(0o444 if kind == 'protected' else 0o644)
+                with patch.object(mount, 'STATE', state), \
+                     patch.object(mount, 'locked', side_effect=lambda: nullcontext()), \
+                     patch.object(mount, 'mounted', return_value=None), \
+                     patch.object(mount.shutil, 'which', side_effect=lambda x: x), \
+                     patch.object(mount, 'RawReader') as reader, \
+                     patch.object(mount, 'run', return_value='/dev/loop7: image') as run:
+                    with self.assertRaisesRegex((ValueError, RuntimeError), message):
+                        mount.mount(source, target, '/fuse', read_write=True)
+                    reader.assert_not_called()
+                    if kind == 'attached':
+                        run.assert_called_once_with('losetup', '-j', str(source))
+                    else:
+                        run.assert_not_called()
+                self.assertFalse(list(state.glob('*.json')))
+
+    def test_cli_flags(self):
+        from psstorage.cli import management
+        for flag in ([], ['--rw'], ['--read-write']):
+            with self.subTest(flag=flag), patch.object(mount, 'mount', return_value={}) as m:
+                management(['mount', '/image', '/target', *flag])
+                m.assert_called_once_with('/image', '/target', None, False, read_write=bool(flag))

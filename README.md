@@ -1,6 +1,6 @@
 # ps-storage
 
-Read-only Linux toolkit for PS4/PS5 USB extended storage research and file-level backups. Uses the existing Linux dm-crypt and upstream fuse-ufs rather than a new filesystem driver. Does not decrypt packages or process licenses.
+Read-only-by-default Linux toolkit for PS4/PS5 USB extended storage research and file-level backups. Uses the existing Linux dm-crypt and upstream fuse-ufs rather than a new filesystem driver. Does not decrypt packages or process licenses.
 
 ## Installation
 
@@ -30,9 +30,25 @@ sudo .venv/bin/psstorage umount /mnt/ps5
 
 `info` and `mount` prompt for the externally supplied extended storage master key (32 bytes in hexadecimal, data key followed by tweak key). No keys are bundled, printed, passed as command-line arguments, or saved to state files. The key is sent to cryptsetup via stdin. The kernel retains the derived key while the mapping is active.
 
-`mount` accepts a regular disk image or a Linux block device. Mountpoints must already exist and be empty. The source is opened read-only; image loop devices and dm-crypt mappings are explicitly read-only, and FUSE is mounted read-only with nodev, nosuid and noexec. `--allow-other` does not override original file ownership or permissions. Use a development image rather than your master backup; do not modify the backing source while mounted. The utility does not globally set physical devices read-only, so other programs must not write to the source.
+`mount` accepts a regular disk image or a Linux block device. Mountpoints must already exist and be empty. By default the source, image loop device, dm-crypt mapping and FUSE mount are read-only. FUSE always uses nodev, nosuid and noexec. `--allow-other` does not override original file ownership or permissions. Use a development image rather than your master backup; do not modify the backing source while mounted. The utility does not globally set physical devices read-only, so other programs must not write to the source.
 
 The tool manages only mounts it creates. It keeps root-only, key-free state and FUSE logs under `/run/psstorage`. Failed operations attempt reverse-order cleanup; if cleanup fails, `status` and `umount` can be retried after resolving the error (e.g. close open files). Do not manually alter managed loop devices or mappings while in use. A hard kill or crash during resource allocation may require manual recovery using `findmnt`, `cryptsetup status` and `losetup -l`. State is local to the current boot/mount namespace. Never blindly close or detach a device from another application.
+
+## Experimental read/write mounting
+
+Use only a disposable writable clone; upstream fuse-ufs write support is experimental and can corrupt filesystem structures. Never test on the original drive or sole backup. The `--rw` (alias `--read-write`) flag enables writes through the loop, dm-crypt and FUSE layers. It is restricted to regular image files, rejects images with no write permission bits, and refuses an image with an existing loop attachment. Do not attach or modify an image concurrently with a writable mount.
+
+```sh
+cp --reflink=always --no-clobber /mnt/devdrive/ps5-dev.img /mnt/devdrive/ps5-restore.img
+chmod 644 /mnt/devdrive/ps5-restore.img
+sudo mkdir -p /mnt/ps5-restore
+sudo .venv/bin/psstorage mount /mnt/devdrive/ps5-restore.img /mnt/ps5-restore \
+    --rw --fuse-bin "$HOME/other/fuse-ufs/fuse-ufs-bin"
+sudo .venv/bin/psstorage status
+sudo .venv/bin/psstorage umount /mnt/ps5-restore
+```
+
+Remount without `--rw` to verify persistence. Matching file checksums alone do not prove filesystem consistency or PS5 acceptance. Writable mounting is not a validated restoration workflow.
 
 ## Existing research commands
 
@@ -53,7 +69,7 @@ Python validates the header and primary superblock before allocating system reso
 
 ## Research results and limitations
 
-A PS5-formatted 4 TB USB extended storage image was successfully mounted manually through this stack. Its little-endian UFS2 superblock specifies 64 KiB blocks, 8 KiB fragments, 425,984 fragments/group and 26,624 inodes/group, matching the observed 3.25 GiB group stride. Nested directory traversal, readable JSON/XML, recognizable package headers and random access in an 81 GB file were demonstrated. Full-file integrity against a console-side reference, other firmware/device variants, and file-level restoration remain unverified. The new automation requires real-system integration testing; unit tests use synthetic fixtures and mocked Linux commands. No write support is provided.
+A PS5-formatted 4 TB USB extended storage image was successfully mounted manually through this stack. Its little-endian UFS2 superblock specifies 64 KiB blocks, 8 KiB fragments, 425,984 fragments/group and 26,624 inodes/group, matching the observed 3.25 GiB group stride. Nested directory traversal, readable JSON/XML, recognizable package headers and random access in an 81 GB file were demonstrated. Full-file integrity against a console-side reference, other firmware/device variants, and file-level restoration remain unverified. The new automation requires real-system integration testing; unit tests use synthetic fixtures and mocked Linux commands. Experimental image-only write mounting is provided; complete restoration and console acceptance remain unverified.
 
 ## References
 

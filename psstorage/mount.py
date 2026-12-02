@@ -1,4 +1,4 @@
-"""Manage read-only loop, dm-crypt and fuse-ufs resources on Linux.
+"""Manage loop, dm-crypt and fuse-ufs resources on Linux.
 
 State contains resource identifiers, never encryption keys. Run as root.
 """
@@ -108,7 +108,7 @@ def cleanup(path, state):
     path.with_suffix('.log').unlink(missing_ok=True)
 
 
-def mount(source, target, fuse_bin=None, allow_other=False):
+def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False):
     source = os.path.realpath(source)
     target = os.path.realpath(target)
     with locked():
@@ -123,28 +123,50 @@ def mount(source, target, fuse_bin=None, allow_other=False):
         for command in ('losetup', 'cryptsetup', 'umount'):
             if not shutil.which(command):
                 raise RuntimeError(f'missing dependency: {command}')
+        source_stat = os.stat(source)
+        is_image = stat.S_ISREG(source_stat.st_mode)
+        if read_write:
+            if not is_image:
+                raise ValueError('experimental --rw requires a regular disk image')
+            if not source_stat.st_mode & 0o222:
+                raise ValueError('image has no write permission bits; use a disposable writable clone')
+            if run('losetup', '-j', source):
+                raise RuntimeError('image already has a loop device; release it before --rw')
+        # Prevent a second managed mount while a writer exists (including hardlink aliases).
+        for existing in STATE.glob('*.json'):
+            other = json.loads(existing.read_text())
+            if read_write or other.get('read_write', False):
+                try:
+                    same = os.path.samefile(source, other['source'])
+                except FileNotFoundError:
+                    same = False
+                if same:
+                    raise RuntimeError('source already managed; unmount it before sharing a writable image')
         with RawReader(source) as reader:
             key = derive(reader, read_master())
             inspect(reader, key)
         state = {'source': source, 'target': target, 'name': 'psstorage-' + uuid.uuid4().hex,
-                 'loop': None, 'mapped': False, 'mount_id': None}
+                 'loop': None, 'mapped': False, 'mount_id': None, 'read_write': read_write}
         save(path, state)
         try:
             device = source
-            if stat.S_ISREG(os.stat(source).st_mode):
-                state['loop'] = run('losetup', '--find', '--show', '--read-only', '--', source)
+            if is_image:
+                loop_opts = [] if read_write else ['--read-only']
+                state['loop'] = run('losetup', '--find', '--show', *loop_opts, '--', source)
                 save(path, state)
                 device = state['loop']
+            crypt_opts = [] if read_write else ['--readonly']
             run('cryptsetup', 'open', '--type', 'plain', '--cipher', 'aes-xts-plain64',
                 '--key-size', '256', '--sector-size', '512', '--hash', 'plain',
-                '--key-file', '-', '--readonly', device, state['name'], data=key)
+                '--key-file', '-', *crypt_opts, device, state['name'], data=key)
             state['mapped'] = True
             save(path, state)
             mapper = '/dev/mapper/' + state['name']
             with RawReader(mapper) as reader:
                 if reader.read_at(SB_OFFSET + MAGIC_OFFSET, 4) != MAGIC.to_bytes(4, 'little'):
                     raise RuntimeError('mapped device superblock verification failed')
-            opts = 'ro,nodev,nosuid,noexec' + (',allow_other' if allow_other else '')
+            mode = 'rw' if read_write else 'ro'
+            opts = mode + ',nodev,nosuid,noexec' + (',allow_other' if allow_other else '')
             # Upstream uses FSName("fusefs"), Subtype("ufs"). Its daemon mode
             # exits before mounting, so keep the foreground child and poll.
             log = path.with_suffix('.log')
@@ -162,8 +184,8 @@ def mount(source, target, fuse_bin=None, allow_other=False):
                             raise RuntimeError('unexpected filesystem at mountpoint')
                         state['mount_id'] = current['id']
                         save(path, state)
-                        if 'ro' not in current['options']:
-                            raise RuntimeError('FUSE mount is not read-only')
+                        if mode not in current['options']:
+                            raise RuntimeError(f'FUSE mount did not use requested {mode} mode')
                         break
                     if child.poll() is not None:
                         raise RuntimeError(f'fuse-ufs exited ({child.returncode}): '
