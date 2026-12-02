@@ -82,7 +82,7 @@ def loop_info(loop):
 def cleanup(path, state):
     """Release in reverse order. Retain recovery state on any error."""
     target = state['target']
-    current = mounted(target)
+    current = mounted(target) if target is not None else None
     if current:
         if current['id'] != state.get('mount_id'):
             raise RuntimeError(f'unrecognized mount at {target}; refusing to unmount')
@@ -108,6 +108,106 @@ def cleanup(path, state):
     path.with_suffix('.log').unlink(missing_ok=True)
 
 
+def prepare_source(source, read_write):
+    """Validate source and reject conflicting managed or loop attachments."""
+    for command in ('losetup', 'cryptsetup'):
+        if not shutil.which(command):
+            raise RuntimeError(f'missing dependency: {command}')
+    source_stat = os.stat(source)
+    is_image = stat.S_ISREG(source_stat.st_mode)
+    if read_write:
+        if not is_image:
+            raise ValueError('experimental --rw requires a regular disk image')
+        if not source_stat.st_mode & 0o222:
+            raise ValueError('image has no write permission bits; use a disposable writable clone')
+        if run('losetup', '-j', source):
+            raise RuntimeError('image already has a loop device; release it before --rw')
+    # Prevent a second managed mount while a writer exists (including hardlink aliases).
+    for existing in STATE.glob('*.json'):
+        other = json.loads(existing.read_text())
+        if read_write or other.get('read_write', False):
+            try:
+                same = os.path.samefile(source, other['source'])
+            except FileNotFoundError:
+                same = False
+            if same:
+                raise RuntimeError('source already managed; unmount it before sharing a writable image')
+    with RawReader(source) as reader:
+        key = derive(reader, read_master())
+        inspect(reader, key)
+    return is_image, key
+
+
+def map_source(path, state, is_image, key):
+    """Create only the backing devices; caller owns rollback and state."""
+    source = state['source']
+    read_write = state['read_write']
+    device = source
+    if is_image:
+        loop_opts = [] if read_write else ['--read-only']
+        state['loop'] = run('losetup', '--find', '--show', *loop_opts, '--', source)
+        save(path, state)
+        device = state['loop']
+    crypt_opts = [] if read_write else ['--readonly']
+    run('cryptsetup', 'open', '--type', 'plain', '--cipher', 'aes-xts-plain64',
+        '--key-size', '256', '--sector-size', '512', '--hash', 'plain',
+        '--key-file', '-', *crypt_opts, device, state['name'], data=key)
+    state['mapped'] = True
+    save(path, state)
+    mapper = '/dev/mapper/' + state['name']
+    with RawReader(mapper) as reader:
+        if reader.read_at(SB_OFFSET + MAGIC_OFFSET, 4) != MAGIC.to_bytes(4, 'little'):
+            raise RuntimeError('mapped device superblock verification failed')
+    return mapper
+
+
+def mapper_record(name):
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,95}', name):
+        raise ValueError('invalid mapper name')
+    return record_path('mapper:' + name)
+
+
+def open_mapping(source, name, *, read_write=False):
+    """Create a managed mapping without mounting a filesystem."""
+    source = os.path.realpath(source)
+    with locked():
+        path = mapper_record(name)
+        mapper = '/dev/mapper/' + name
+        if path.exists() or os.path.lexists(mapper):
+            raise RuntimeError('mapper name already in use; inspect status first')
+        for existing in STATE.glob('*.json'):
+            if json.loads(existing.read_text())['name'] == name:
+                raise RuntimeError('mapper name already managed; inspect status first')
+        is_image, key = prepare_source(source, read_write)
+        state = {'source': source, 'target': None, 'name': name,
+                 'loop': None, 'mapped': False, 'mount_id': None,
+                 'read_write': read_write, 'mapper': mapper}
+        save(path, state)
+        try:
+            map_source(path, state, is_image, key)
+        except BaseException as original:
+            try:
+                cleanup(path, state)
+            except Exception as failure:
+                raise RuntimeError(f'open failed: {original}; cleanup failed: {failure}; '
+                                   f'recovery record: {path}') from original
+            raise
+        return state
+
+
+def close_mapping(name):
+    """Close only a standalone managed mapper, never unmount external FUSE."""
+    with locked():
+        path = mapper_record(name)
+        if not path.exists():
+            raise ValueError(f'no standalone managed mapper named {name}')
+        state = json.loads(path.read_text())
+        if state.get('target') is not None or state['name'] != name:
+            raise RuntimeError('unexpected mapping record; refusing to close')
+        # cryptsetup close refuses a busy mapping. Keep state/loop on failure.
+        cleanup(path, state)
+
+
 def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False):
     source = os.path.realpath(source)
     target = os.path.realpath(target)
@@ -120,51 +220,14 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False)
         fuse = shutil.which(fuse_bin or 'fuse-ufs') or (shutil.which('fuse-ufs-bin') if not fuse_bin else None)
         if not fuse:
             raise RuntimeError('fuse-ufs not found; specify --fuse-bin /path/to/fuse-ufs-bin')
-        for command in ('losetup', 'cryptsetup', 'umount'):
-            if not shutil.which(command):
-                raise RuntimeError(f'missing dependency: {command}')
-        source_stat = os.stat(source)
-        is_image = stat.S_ISREG(source_stat.st_mode)
-        if read_write:
-            if not is_image:
-                raise ValueError('experimental --rw requires a regular disk image')
-            if not source_stat.st_mode & 0o222:
-                raise ValueError('image has no write permission bits; use a disposable writable clone')
-            if run('losetup', '-j', source):
-                raise RuntimeError('image already has a loop device; release it before --rw')
-        # Prevent a second managed mount while a writer exists (including hardlink aliases).
-        for existing in STATE.glob('*.json'):
-            other = json.loads(existing.read_text())
-            if read_write or other.get('read_write', False):
-                try:
-                    same = os.path.samefile(source, other['source'])
-                except FileNotFoundError:
-                    same = False
-                if same:
-                    raise RuntimeError('source already managed; unmount it before sharing a writable image')
-        with RawReader(source) as reader:
-            key = derive(reader, read_master())
-            inspect(reader, key)
+        if not shutil.which('umount'):
+            raise RuntimeError('missing dependency: umount')
+        is_image, key = prepare_source(source, read_write)
         state = {'source': source, 'target': target, 'name': 'psstorage-' + uuid.uuid4().hex,
                  'loop': None, 'mapped': False, 'mount_id': None, 'read_write': read_write}
         save(path, state)
         try:
-            device = source
-            if is_image:
-                loop_opts = [] if read_write else ['--read-only']
-                state['loop'] = run('losetup', '--find', '--show', *loop_opts, '--', source)
-                save(path, state)
-                device = state['loop']
-            crypt_opts = [] if read_write else ['--readonly']
-            run('cryptsetup', 'open', '--type', 'plain', '--cipher', 'aes-xts-plain64',
-                '--key-size', '256', '--sector-size', '512', '--hash', 'plain',
-                '--key-file', '-', *crypt_opts, device, state['name'], data=key)
-            state['mapped'] = True
-            save(path, state)
-            mapper = '/dev/mapper/' + state['name']
-            with RawReader(mapper) as reader:
-                if reader.read_at(SB_OFFSET + MAGIC_OFFSET, 4) != MAGIC.to_bytes(4, 'little'):
-                    raise RuntimeError('mapped device superblock verification failed')
+            mapper = map_source(path, state, is_image, key)
             mode = 'rw' if read_write else 'ro'
             opts = mode + ',nodev,nosuid,noexec' + (',allow_other' if allow_other else '')
             # Upstream uses FSName("fusefs"), Subtype("ufs"). Its daemon mode
@@ -230,8 +293,9 @@ def status():
         records = []
         for path in sorted(STATE.glob('*.json')):
             state = json.loads(path.read_text())
-            current = mounted(state['target'])
+            current = mounted(state['target']) if state['target'] is not None else None
             state['mounted'] = bool(current and current['id'] == state['mount_id'])
+            state['mapper'] = '/dev/mapper/' + state['name']
             state['mapper_present'] = os.path.exists('/dev/mapper/' + state['name'])
             records.append(state)
         return records
