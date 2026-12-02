@@ -50,6 +50,27 @@ sudo .venv/bin/psstorage umount /mnt/ps5-restore
 
 Remount without `--rw` to verify persistence. Matching file checksums alone do not prove filesystem consistency or PS5 acceptance. Writable mounting is not a validated restoration workflow.
 
+## Standalone decoded devices (benchmarking)
+
+Use `open` to create only the loop and dm-crypt devices, leaving the
+filesystem mount lifecycle to another program. It uses the same key
+input and validation as `mount`, and requires no FUSE binary.
+
+```sh
+sudo --preserve-env=PS_DRIVE_KEY .venv/bin/psstorage open \
+    /mnt/devdrive/ps5-sacrifice-1.img --name ps5-bench-1 --rw
+sudo .venv/bin/psstorage status
+# Use /dev/mapper/ps5-bench-1 with the benchmark.
+# Unmount and stop any external filesystem driver before closing:
+sudo .venv/bin/psstorage close ps5-bench-1
+```
+
+Without `--rw` both backing layers are read-only. A busy mapper cannot
+be closed; its recovery record and loop attachment are retained for
+retry. The tool does not unmount a filesystem created by another program.
+The status field `mounted` describes only mounts managed by psstorage.
+Standalone mappings use the same source-conflict checks as managed mounts.
+
 ## Existing research commands
 
 The original source-first syntax remains supported:

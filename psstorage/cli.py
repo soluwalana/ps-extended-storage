@@ -24,7 +24,14 @@ def management(argv):
     a.add_argument('--rw', '--read-write', dest='read_write', action='store_true',
                    help='EXPERIMENTAL: permit writes to a disposable image only')
     a.add_argument('--allow-other', action='store_true', help='allow other users subject to original permissions')
-    sub.add_parser('status', help='list managed mounts')
+    a = sub.add_parser('open', help='open a decoded device without mounting FUSE')
+    a.add_argument('source')
+    a.add_argument('--name', required=True, help='device mapper name')
+    a.add_argument('--rw', '--read-write', dest='read_write', action='store_true',
+                   help='EXPERIMENTAL: permit writes to a disposable image only')
+    a = sub.add_parser('close', help='close a standalone managed device')
+    a.add_argument('name')
+    sub.add_parser('status', help='list managed mounts and standalone mappings')
     a = sub.add_parser('umount', aliases=['unmount'], help='release managed mount and backing devices')
     a.add_argument('target')
     args = p.parse_args(argv)
@@ -38,6 +45,13 @@ def management(argv):
                       file=sys.stderr)
             result = manager.mount(args.source, args.target, args.fuse_bin, args.allow_other,
                                    read_write=args.read_write)
+        elif args.command == 'open':
+            if args.read_write:
+                print('WARNING: use a disposable writable clone only.', file=sys.stderr)
+            result = manager.open_mapping(args.source, args.name, read_write=args.read_write)
+        elif args.command == 'close':
+            manager.close_mapping(args.name)
+            result = {'closed': args.name}
         elif args.command == 'status':
             result = manager.status()
         else:
@@ -51,10 +65,10 @@ def management(argv):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount'):
+    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'open', 'close', 'status', 'umount', 'unmount'):
         return management(sys.argv[1:])
     if len(sys.argv) == 1 or sys.argv[1] in ('-h', '--help'):
-        print('Management: psstorage {info,mount,status,umount} --help')
+        print('Management: psstorage {info,mount,open,close,status,umount} --help')
         print('Diagnostics: psstorage SOURCE {probe,sample} --help')
         if len(sys.argv) == 1:
             return

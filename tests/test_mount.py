@@ -147,3 +147,82 @@ class WriteGuardTests(unittest.TestCase):
             with self.subTest(flag=flag), patch.object(mount, 'mount', return_value={}) as m:
                 management(['mount', '/image', '/target', *flag])
                 m.assert_called_once_with('/image', '/target', None, False, read_write=bool(flag))
+
+
+class StandaloneMappingTests(unittest.TestCase):
+    def test_lifecycle_and_busy_close(self):
+        from contextlib import nullcontext
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            with patch.object(mount, 'STATE', state_dir), \
+                 patch.object(mount, 'locked', side_effect=lambda: nullcontext()), \
+                 patch.object(mount, 'prepare_source', return_value=(True, b'key')), \
+                 patch.object(mount, 'map_source') as mapping, \
+                 patch.object(mount, 'mounted') as mounted, \
+                 patch.object(mount.os.path, 'lexists', return_value=False), \
+                 patch.object(mount.subprocess, 'Popen') as popen:
+                def create(path, state, is_image, key):
+                    state.update(loop='/dev/loop7', mapped=True)
+                    mount.save(path, state)
+                    return state['mapper']
+                mapping.side_effect = create
+                result = mount.open_mapping('/image', 'ps5-bench-1', read_write=True)
+                self.assertEqual(result['mapper'], '/dev/mapper/ps5-bench-1')
+                self.assertIsNone(result['target'])
+                path = mount.mapper_record('ps5-bench-1')
+                self.assertTrue(path.exists())
+                self.assertTrue(mount.prepare_source.call_args.args[1])
+                self.assertNotIn('key', path.read_text())
+                with self.assertRaisesRegex(RuntimeError, 'already in use'):
+                    mount.open_mapping('/image', 'ps5-bench-1')
+                with patch.object(mount.os.path, 'exists', return_value=True), \
+                     patch.object(mount, 'run', side_effect=RuntimeError('busy')) as run:
+                    with self.assertRaisesRegex(RuntimeError, 'busy'):
+                        mount.close_mapping('ps5-bench-1')
+                    run.assert_called_once_with('cryptsetup', 'close', 'ps5-bench-1')
+                self.assertTrue(path.exists())
+                with patch.object(mount.os.path, 'exists', return_value=True), \
+                     patch.object(mount, 'run') as run, \
+                     patch.object(mount, 'loop_info', return_value={'back-file':'/image'}):
+                    mount.close_mapping('ps5-bench-1')
+                    self.assertEqual(run.call_args_list, [
+                        call('cryptsetup', 'close', 'ps5-bench-1'),
+                        call('losetup', '--detach', '/dev/loop7')])
+                self.assertFalse(path.exists())
+                mounted.assert_not_called()
+                popen.assert_not_called()
+
+    def test_invalid_name(self):
+        for name in ('', '../foreign', '/dev/mapper/x', '-option', 'a b'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                mount.mapper_record(name)
+
+    def test_open_rollback(self):
+        from contextlib import nullcontext
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            with patch.object(mount, 'STATE', state_dir), \
+                 patch.object(mount, 'locked', side_effect=lambda: nullcontext()), \
+                 patch.object(mount, 'prepare_source', return_value=(True, b'key')), \
+                 patch.object(mount.os.path, 'lexists', return_value=False), \
+                 patch.object(mount, 'map_source') as mapping, \
+                 patch.object(mount, 'run') as run, \
+                 patch.object(mount, 'loop_info', return_value={'back-file':'/image'}):
+                def fail(path, state, is_image, key):
+                    state['loop'] = '/dev/loop7'
+                    mount.save(path, state)
+                    raise RuntimeError('simulated mapping failure')
+                mapping.side_effect = fail
+                with self.assertRaisesRegex(RuntimeError, 'simulated mapping failure'):
+                    mount.open_mapping('/image', 'ps5-bench-1')
+                run.assert_called_once_with('losetup', '--detach', '/dev/loop7')
+                self.assertFalse(list(state_dir.glob('*.json')))
+
+    def test_cli(self):
+        from psstorage.cli import management
+        with patch.object(mount, 'open_mapping', return_value={}) as opened:
+            management(['open', '/image', '--name', 'ps5-bench-1', '--rw'])
+            opened.assert_called_once_with('/image', 'ps5-bench-1', read_write=True)
+        with patch.object(mount, 'close_mapping') as closed:
+            management(['close', 'ps5-bench-1'])
+            closed.assert_called_once_with('ps5-bench-1')
