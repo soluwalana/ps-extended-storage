@@ -147,3 +147,10 @@ class WriteGuardTests(unittest.TestCase):
             with self.subTest(flag=flag), patch.object(mount, 'mount', return_value={}) as m:
                 management(['mount', '/image', '/target', *flag])
                 m.assert_called_once_with('/image', '/target', None, False, read_write=bool(flag))
+
+    def test_profile_timeout_cli(self):
+        from psstorage.cli import management
+        with patch.object(mount, 'mount', return_value={}) as m:
+            management(['mount', '/image', '/target', '--profile', 'ps5', '--mount-timeout', '300'])
+            m.assert_called_once_with('/image', '/target', None, False, read_write=False,
+                                      profile='ps5', mount_timeout=300.0)

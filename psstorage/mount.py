@@ -108,9 +108,13 @@ def cleanup(path, state):
     path.with_suffix('.log').unlink(missing_ok=True)
 
 
-def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False, profile=None):
+def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False, profile=None, mount_timeout=None):
     if profile not in (None, 'ps5'):
         raise ValueError('unsupported filesystem profile')
+    if mount_timeout is None:
+        mount_timeout = 180 if profile == 'ps5' else 15
+    if not isinstance(mount_timeout, (int, float)) or not 0 < mount_timeout <= 3600:
+        raise ValueError('mount timeout must be between 0 and 3600 seconds')
     source = os.path.realpath(source)
     target = os.path.realpath(target)
     with locked():
@@ -178,7 +182,7 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
                     child = subprocess.Popen([fuse, *(['--profile', profile] if profile else []), '-f', '-o', opts, mapper, target],
                                              stdin=subprocess.DEVNULL, stdout=output,
                                              stderr=output, start_new_session=True)
-                deadline = time.monotonic() + 15
+                deadline = time.monotonic() + mount_timeout
                 while time.monotonic() < deadline:
                     current = mounted(target)
                     if current:
@@ -194,7 +198,8 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
                                            + log.read_text(errors='replace')[-4096:])
                     time.sleep(0.1)
                 else:
-                    raise RuntimeError('timed out waiting for FUSE mount')
+                    raise RuntimeError(f'timed out waiting for FUSE mount after {mount_timeout:g}s; '
+                                       'last driver log:\n' + log.read_text(errors='replace')[-8192:])
             except BaseException:
                 if child is not None and child.poll() is None:
                     child.terminate()

@@ -22,6 +22,7 @@ def management(argv):
     a.add_argument('source'); a.add_argument('target')
     a.add_argument('--fuse-bin', help='path to upstream fuse-ufs binary')
     a.add_argument('--profile', choices=['ps5'], help='explicit experimental SonyUFS profile')
+    a.add_argument('--mount-timeout', type=float, help='FUSE startup timeout in seconds (PS5: 180, ordinary UFS: 15)')
     a.add_argument('--rw', '--read-write', dest='read_write', action='store_true',
                    help='EXPERIMENTAL: permit writes to a disposable image only')
     a.add_argument('--allow-other', action='store_true', help='allow other users subject to original permissions')
@@ -55,7 +56,8 @@ def management(argv):
                 print('WARNING: experimental UFS writes can corrupt the image; use a disposable clone.',
                       file=sys.stderr)
             result = manager.mount(args.source, args.target, args.fuse_bin, args.allow_other,
-                                   read_write=args.read_write, **({'profile': args.profile} if args.profile else {}))
+                                   read_write=args.read_write, **({'profile': args.profile} if args.profile else {}),
+                                   **({'mount_timeout': args.mount_timeout} if args.mount_timeout is not None else {}))
         elif args.command in ('list', 'backup', 'verify', 'restore'):
             from .titles import command
             result = command(args)
