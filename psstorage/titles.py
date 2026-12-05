@@ -14,6 +14,8 @@ import stat
 import sys
 import tempfile
 
+from .progress import Progress, amount
+
 from .bgft import (Volume, PDB, TITLE, CONTENT, TASK_ID, TASK, TASK_REF,
                    REF_FIELD, task_owner, require, sync_dir, MAX_PDB)
 
@@ -197,40 +199,58 @@ def entries(v, roots):
     return list(result.values())
 
 
-def hash_file(path):
+def hash_file(path, *, progress=None, label=None, action='hash'):
     h = hashlib.sha256()
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
         before = os.fstat(f.fileno())
         require(stat.S_ISREG(before.st_mode), 'not a regular file: ' + str(path))
+        if progress:
+            progress.start_file(action, label or path, before.st_size)
         while data := f.read(CHUNK):
             h.update(data)
+            if progress:
+                progress.advance(len(data))
         after = os.fstat(f.fileno())
         require((before.st_size, before.st_mtime_ns, before.st_ino) ==
                 (after.st_size, after.st_mtime_ns, after.st_ino), 'file changed: ' + str(path))
+    if progress:
+        progress.finish_file()
     return h.hexdigest()
 
 
-def copy_file(source, dest, expected=None, raw=None):
+def copy_file(source, dest, expected=None, raw=None, *, progress=None, label=None):
     h = hashlib.sha256()
     with dest.open('xb') as out:
         if raw is not None:
+            if progress:
+                progress.start_file('copy', label or source, len(raw))
             out.write(raw)
             h.update(raw)
+            if progress:
+                progress.advance(len(raw))
         else:
             with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as inp:
                 before = os.fstat(inp.fileno())
                 require(stat.S_ISREG(before.st_mode), 'source is not a regular file')
+                if progress:
+                    progress.start_file('copy', label or source, before.st_size)
                 while data := inp.read(CHUNK):
                     out.write(data)
                     h.update(data)
+                    if progress:
+                        progress.advance(len(data))
                 after = os.fstat(inp.fileno())
                 require((before.st_ino, before.st_size, before.st_mtime_ns) ==
                         (after.st_ino, after.st_size, after.st_mtime_ns), 'source changed during copy')
+        if progress:
+            progress.finish_file()
+            if progress.verbose or progress.file_total >= 64 * 1024**2:
+                progress.log(f'flush {label or dest}')
         out.flush()
         os.fsync(out.fileno())
     digest = h.hexdigest()
     require(expected is None or digest == expected, 'source hash mismatch: ' + str(source))
-    require(hash_file(dest) == digest, 'readback hash mismatch: ' + str(dest))
+    require(hash_file(dest, progress=progress, label=label, action='readback') == digest, 'readback hash mismatch: ' + str(dest))
     return digest
 
 
@@ -274,20 +294,26 @@ def stable_entry(e):
     return {k: val for k, val in e.items() if k not in ('sha256', 'atime_ns')}
 
 
-def check_resume(v, path, title, es):
+def check_resume(v, path, title, es, *, progress=None):
     """Reuse only a complete, verified archive matching the current source."""
-    manifest = verify_archive(path, expected_title=title)
+    manifest = verify_archive(path, expected_title=title, progress=progress)
     require([stable_entry(e) for e in es] ==
             [stable_entry(e) for e in manifest['entries']],
             'resume inventory differs from source: ' + title)
+    if progress:
+        progress.phase(f'{title} resume source verification', sum(e.get('size', 0) for e in es))
     for e in manifest['entries']:
         if e['type'] == 'file':
-            require(hash_file(v.path(e['path'])) == e['sha256'],
+            require(hash_file(v.path(e['path']), progress=progress, label=e['path'], action='source hash') == e['sha256'],
                     'resume source hash differs: ' + e['path'])
+    if progress:
+        progress.finish_phase()
     return manifest
 
 
-def backup(root, output, titles=(), *, dry_run=False, resume=False):
+def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=None):
+    if progress:
+        progress.log('backup: discovering titles and building source inventory')
     v = Volume(root)
     out = Path(output).resolve()
     separate(v.root, out)
@@ -297,8 +323,11 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False):
                            [(r, 'transfer-evidence') for r in row['transfer_tasks']]))
              for row in chosen]
     reused = {}
-    for row, es in plans:
+    for index, (row, es) in enumerate(plans, 1):
         title = row['title_id']
+        if progress:
+            progress.log(f'preflight {index}/{len(plans)} {title} {row.get("display_name") or ""}: '
+                         f'{amount(sum(e.get("size", 0) for e in es))}')
         # Check every selected package inventory before copying payloads.
         by_path = {e['path']: e for e in es}
         for rel, e in by_path.items():
@@ -314,6 +343,10 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False):
             reused[title] = path
     total = sum(e.get('size', 0) for row, es in plans if row['title_id'] not in reused
                 for e in es)
+    library_bytes = sum(e.get('size', 0) for _, es in plans for e in es)
+    if progress:
+        progress.log(f'backup plan: {len(plans)} titles, {amount(library_bytes)} payload, '
+                     f'{len(reused)} resume candidates, {amount(total)} new copies')
     if dry_run:
         return {'status': 'dry-run', 'titles': chosen, 'bytes': total,
                 'warnings': inventory['warnings'], 'resume_candidates': sorted(reused)}
@@ -325,10 +358,17 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False):
     for row, es in plans:
         title = row['title_id']
         if title in reused:
-            check_resume(v, reused[title], title, es)
+            if progress:
+                progress.log(f'resume: checking {title} {reused[title].name}')
+            check_resume(v, reused[title], title, es, progress=progress)
     reports = []
-    for row, es in plans:
+    completed_bytes = 0
+    for index, (row, es) in enumerate(plans, 1):
         title = row['title_id']
+        title_bytes = sum(e.get('size', 0) for e in es)
+        if progress:
+            progress.log(f'backup title {index}/{len(plans)} {title} {row.get("display_name") or ""}: '
+                         f'{amount(title_bytes)}; library published {amount(completed_bytes)}/{amount(library_bytes)}')
         stage = out / (title + '.partial')
         if title in reused:
             if reused[title] == stage:
@@ -351,7 +391,13 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False):
             atomic_json(out / 'library.json', {'schema_version': SCHEMA,
                         'titles': sorted(p.name for p in out.iterdir()
                                          if TITLE.fullmatch(p.name) and p.is_dir())})
+            completed_bytes += title_bytes
+            if progress:
+                progress.log(f'{title} reused and verified; library {index}/{len(plans)} titles, '
+                             f'{amount(completed_bytes)}/{amount(library_bytes)} published')
             continue
+        if progress:
+            progress.phase(f'{title} copy + readback', 2 * title_bytes)
         stage.mkdir(mode=0o700)
         fs = stage / 'filesystem'
         fs.mkdir(mode=0o700)
@@ -364,9 +410,12 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False):
                 s = source.stat()
                 require(s.st_size == e['size'] and s.st_mtime_ns == e['mtime_ns'],
                         'source changed since inventory: ' + e['path'])
-                e['sha256'] = copy_file(source, dest)
+                e['sha256'] = copy_file(source, dest, progress=progress, label=e['path'])
                 require(source.stat().st_mtime_ns == e['mtime_ns'] and
                         dest.stat().st_size == e['size'], 'source changed since inventory')
+        if progress:
+            progress.finish_phase()
+            progress.log(f'{title}: rechecking source inventory and writing manifest')
         # Directory enumeration detects added/removed files during copying.
         after = entries(v, [(r, 'title') for r in row['roots']] +
                         [(r, 'transfer-evidence') for r in row['transfer_tasks']])
@@ -374,7 +423,9 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False):
                 'source inventory changed during backup')
         manifest = {**row, 'schema_version': SCHEMA, 'complete': True, 'entries': es}
         atomic_json(stage / 'manifest.json', manifest)
-        verify_archive(stage, expected_title=title)
+        verify_archive(stage, expected_title=title, progress=progress)
+        if progress:
+            progress.log(f'{title}: syncing directories and publishing archive')
         for e in reversed(es):
             if e['type'] == 'directory':
                 sync_dir(fs / e['path'])
@@ -389,6 +440,10 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False):
         atomic_json(out / 'library.json', {'schema_version': SCHEMA,
                     'titles': sorted(p.name for p in out.iterdir()
                                      if TITLE.fullmatch(p.name) and p.is_dir())})
+        completed_bytes += title_bytes
+        if progress:
+            progress.log(f'{title} verified and published; library {index}/{len(plans)} titles, '
+                         f'{amount(completed_bytes)}/{amount(library_bytes)} published')
     return {'status': 'complete', 'titles': reports, 'warnings': inventory['warnings']}
 
 
@@ -482,7 +537,7 @@ def verify_package_json(rel, data, by_path):
                 'missing/wrong-size consolidated PS4 package: '+rel)
 
 
-def verify_archive(path, expected_title=None):
+def verify_archive(path, expected_title=None, *, progress=None):
     path = Path(path)
     require(path.is_dir() and not path.is_symlink(), 'invalid title archive')
     require({p.name for p in path.iterdir()} == {'manifest.json', 'filesystem'},
@@ -498,6 +553,8 @@ def verify_archive(path, expected_title=None):
     for e in manifest['entries']:
         validate_entry(e, title, by_path)
     require(by_path, 'empty archive')
+    if progress:
+        progress.phase(f'{title} archive verification', sum(e.get('size', 0) for e in by_path.values()))
     for rel, e in by_path.items():
         if e['role'] == 'parent':
             require(any(p.startswith(rel + '/') and x['role'] != 'parent'
@@ -505,7 +562,7 @@ def verify_archive(path, expected_title=None):
         p = fs.path(rel)
         require(p.is_dir() == (e['type'] == 'directory'), 'object type mismatch: ' + rel)
         if e['type'] == 'file':
-            require(p.stat().st_size == e['size'] and hash_file(p) == e['sha256'],
+            require(p.stat().st_size == e['size'] and hash_file(p, progress=progress, label=rel, action='archive hash') == e['sha256'],
                     'archive integrity failure: ' + rel)
             if rel.endswith('.pdb'):
                 raw = read_small(fs, rel)
@@ -548,10 +605,12 @@ def verify_archive(path, expected_title=None):
     for task in {task_root(p) for p,e in by_path.items() if e['role']=='transfer-evidence'}:
         require(task and set(p for p in by_path if p.startswith(task+'/')) ==
                 {task+'/d0.pdb',task+'/d1.pdb'}, 'incomplete BGFT evidence pair')
+    if progress:
+        progress.finish_phase()
     return manifest
 
 
-def archives(source, titles=()):
+def archives(source, titles=(), *, progress=None):
     root = safe_host_dir(source)
     if os.path.lexists(root / 'manifest.json'):
         require(not titles or set(titles) == {root.name}, 'requested title differs from archive')
@@ -561,14 +620,19 @@ def archives(source, titles=()):
         ids = sorted(set(titles)) if titles else sorted(by_id)
         require(ids and all(TITLE.fullmatch(t) and t in by_id for t in ids), 'title archive not found')
         paths = [by_id[t] for t in ids]
-    return [(p, verify_archive(p)) for p in paths]
+    result = []
+    for index, p in enumerate(paths, 1):
+        if progress:
+            progress.log(f'verify title {index}/{len(paths)} {p.name}')
+        result.append((p, verify_archive(p, progress=progress)))
+    return result
 
 
-def verify(source, titles=()):
+def verify(source, titles=(), *, progress=None):
     return {'status': 'verified', 'titles': [
         {'title_id': m['title_id'], 'files': sum(e['type']=='file' for e in m['entries']),
          'bytes': sum(e.get('size',0) for e in m['entries'])}
-        for _,m in archives(source,titles)]}
+        for _,m in archives(source,titles,progress=progress)]}
 
 
 def prepared_pdb(fs, e):
@@ -602,9 +666,13 @@ def set_attrs(path, entry):
     os.utime(path, ns=(entry['atime_ns'], entry['mtime_ns']), follow_symlinks=False)
 
 
-def restore(source, output, titles=(), *, dry_run=False, sync=None):
+def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=None):
+    if progress:
+        progress.log('restore: validating source archives')
     v = Volume(output)
-    selected = archives(source, titles)
+    selected = archives(source, titles, progress=progress)
+    if progress:
+        progress.log('restore: checking destination conflicts and available space')
     selected_ids = {m['title_id'] for _,m in selected}
     dirs, files, modified = {}, {}, []
     skipped = []
@@ -674,12 +742,17 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None):
     # Payload first, registration metadata last; create directories with
     # temporary permissions and restore their attributes after all writes.
     try:
+        if progress:
+            progress.log(f'restore: creating {len(newdirs)} directories')
         for rel,e in sorted(newdirs.items(),key=lambda x:x[0].count('/')):
             (v.root/rel).mkdir(mode=0o700)
         def priority(item):
             rel,(fs,e,raw)=item
             return ('hardlink_to' in e, not rel.lower().endswith(('.pkg','.pfs')), rel)
         expected={}
+        if progress:
+            progress.phase('restore copy + readback', 2 * sum(len(raw) if raw is not None else e['size']
+                           for _,e,raw in files.values() if 'hardlink_to' not in e))
         for rel,(fs,e,raw) in sorted(files.items(),key=priority):
             path=v.root/rel
             if 'hardlink_to' in e:
@@ -687,14 +760,24 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None):
                 expected[rel]=e['sha256']
             else:
                 digest=hashlib.sha256(raw).hexdigest() if raw is not None else e['sha256']
-                copy_file(fs.path(rel),path,digest,raw=raw)
+                copy_file(fs.path(rel),path,digest,raw=raw,progress=progress,label=rel)
                 set_attrs(path,e)
                 expected[rel]=digest
-            print('restored '+rel, file=sys.stderr)
+            if progress and progress.verbose:
+                progress.log('restored '+rel)
+        if progress:
+            progress.finish_phase()
+            progress.log('restore: flushing filesystem before final verification')
         # Verify before final timestamps so readback does not alter restored atime.
         sync()
+        if progress:
+            progress.phase('restore final readback', sum(len(raw) if raw is not None else e['size']
+                           for _,e,raw in files.values()))
         for rel,digest in expected.items():
-            require(hash_file(v.path(rel))==digest,'restore readback mismatch: '+rel)
+            require(hash_file(v.path(rel),progress=progress,label=rel,action='destination hash')==digest,'restore readback mismatch: '+rel)
+        if progress:
+            progress.finish_phase()
+            progress.log('restore: applying final timestamps and directory attributes')
         for rel,(fs,e,raw) in files.items():
             path=v.path(rel)
             os.utime(path,ns=(e['atime_ns'],e['mtime_ns']),follow_symlinks=False)
@@ -702,6 +785,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None):
                 require(path.stat().st_ino==v.path(e['hardlink_to']).stat().st_ino,'hardlink mismatch')
         for rel,e in sorted(newdirs.items(),key=lambda x:x[0].count('/'),reverse=True):
             set_attrs(v.path(rel),e)
+        if progress:
+            progress.log('restore: final filesystem flush and attribute verification')
         sync()
         for rel,e in list(newdirs.items())+[(p,e) for p,(_,e,_) in files.items()]:
             p=v.path(rel)
@@ -713,6 +798,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None):
                             for k,val in e['xattrs'].items()),'restored xattr mismatch: '+rel)
         # No archived transfer task is created by restore. Existing unrelated
         # registrations remain untouched; the preflight rejects selected-title tasks.
+        if progress:
+            progress.log('restore complete; native validation required')
         return {**report,'status':'restored','native_validation':'required'}
     except Exception as exc:
         raise RuntimeError('restore incomplete; discard or inspect disposable clone: '+str(exc)) from exc
@@ -746,14 +833,15 @@ def managed(source, writable=False):
 
 def command(args):
     op=args.command
+    progress = None if op=='list' or getattr(args, 'quiet', False) else Progress(verbose=getattr(args, 'verbose', False))
     if op=='verify':
-        return verify(args.source,args.titles)
+        return verify(args.source,args.titles,progress=progress)
     if op=='restore':
         with managed(args.output,writable=True) as (root,flush):
-            return restore(args.source,root,args.titles,dry_run=args.dry_run,sync=flush)
+            return restore(args.source,root,args.titles,dry_run=args.dry_run,sync=flush,progress=progress)
     with managed(args.source) as (root,_):
         if op=='list':
             return discover(root)
         require(not args.all or not args.titles,'--all conflicts with explicit title IDs')
         require(args.all or args.titles,'specify --all or title IDs')
-        return backup(root,args.output,args.titles,dry_run=args.dry_run,resume=args.resume)
+        return backup(root,args.output,args.titles,dry_run=args.dry_run,resume=args.resume,progress=progress)

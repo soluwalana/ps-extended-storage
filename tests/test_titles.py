@@ -143,6 +143,26 @@ class TitleTests(unittest.TestCase):
             backup(self.src,self.out,dry_run=True)
         self.assertFalse(self.out.exists())
 
+    def test_progress_copy_and_hash(self):
+        from io import StringIO
+        from psstorage.progress import Progress
+        from psstorage.titles import copy_file, hash_file
+        stream = StringIO()
+        progress = Progress(stream=stream, verbose=True, interval=0)
+        source = self.src/'user/app'/MAG/'app.pkg'
+        dest = self.dst/'test.pkg'
+        size = source.stat().st_size
+        progress.phase('test copy', 2*size)
+        digest = copy_file(source, dest, progress=progress, label='app.pkg')
+        self.assertEqual(progress.phase_done, 2*size)
+        progress.finish_phase()
+        progress.phase('test verification', size)
+        self.assertEqual(hash_file(dest, progress=progress), digest)
+        self.assertEqual(progress.phase_done, size)
+        log = stream.getvalue()
+        for word in ('copy app.pkg', 'readback app.pkg', 'MiB/s', 'phase ETA', '100.0%', 'test copy complete'):
+            self.assertIn(word, log)
+
     def test_dry_run(self):
         self.assertEqual(backup(self.src,self.out,[MAG],dry_run=True)['status'],'dry-run')
         self.assertFalse(self.out.exists())

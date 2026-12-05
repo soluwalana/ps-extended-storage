@@ -40,6 +40,9 @@ def management(argv):
         a.add_argument('--source', required=True)
         if op != 'list':
             a.add_argument('titles', nargs='*')
+            verbosity = a.add_mutually_exclusive_group()
+            verbosity.add_argument('--quiet', action='store_true', help='suppress progress logs')
+            verbosity.add_argument('--verbose', action='store_true', help='show every file, including small metadata')
         if op in ('backup', 'restore'):
             a.add_argument('--output', required=True)
             a.add_argument('--dry-run', action='store_true')

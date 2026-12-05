@@ -92,3 +92,15 @@ recopying a completed stage rejected by an earlier validator. Incomplete
 stages without a manifest still require manual recovery or relocation;
 no file-level partial-copy resume is implemented. Dry-run reports reuse
 candidates without hashing their full payloads.
+
+## Transfer progress
+
+Backup, resume, verify and restore emit timestamped progress lines to stderr
+by default. Stdout remains the final machine-readable JSON. Progress identifies
+preflight, title number, filename, copy, readback, verification, flush and
+publication phases. Long file transfers report bytes, percent, average MiB/s
+and approximate phase ETA every two seconds while chunks are advancing. Phase
+bytes count actual logical I/O passes (copy + readback counts twice), whereas
+published library bytes count each title once. Use `--verbose` for every small
+file, or `--quiet` for no progress. A stalled read or fsync cannot produce a
+chunk update; the preceding phase/file message identifies the operation.
