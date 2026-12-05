@@ -15,6 +15,7 @@ import sys
 import tempfile
 
 from .progress import Progress, amount
+from .transfer import Journal, DEFAULT_INTERVAL, fingerprint, identity
 
 from .bgft import (Volume, PDB, TITLE, CONTENT, TASK_ID, TASK, TASK_REF,
                    REF_FIELD, task_owner, require, sync_dir, MAX_PDB)
@@ -220,8 +221,13 @@ def hash_file(path, *, progress=None, label=None, action='hash'):
 
 
 def copy_file(source, dest, expected=None, raw=None, *, progress=None, label=None,
-              readback=True):
+              readback=True, journal=None, size=None, sync=None):
     """Hash and fsync a copy, optionally verifying destination bytes by readback."""
+    if journal is not None:
+        require(not readback and label is not None and size is not None,
+                'checkpoint copy requires explicit size and key')
+        return journal.copy(source, dest, label, size, expected, raw,
+                            progress=progress, sync=sync, chunk=CHUNK)
     h = hashlib.sha256()
     with dest.open('xb') as out:
         if raw is not None:
@@ -373,7 +379,8 @@ def check_resume(v, path, title, es, *, progress=None):
     return manifest
 
 
-def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=None):
+def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=None,
+           checkpoint=DEFAULT_INTERVAL, source_identity=None):
     if progress:
         progress.log('backup: discovering titles and building source inventory')
     v = Volume(root)
@@ -385,6 +392,7 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
                            [(r, 'transfer-evidence') for r in row['transfer_tasks']]))
              for row in chosen]
     reused = {}
+    journals = {}
     for index, (row, es) in enumerate(plans, 1):
         title = row['title_id']
         if progress:
@@ -400,11 +408,22 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
         if existing:
             require(resume and len(existing) == 1, 'archive conflict: ' + title)
             path = existing[0]
-            require((path / 'manifest.json').is_file(),
-                    'resume requires a completed staging manifest: ' + title)
-            reused[title] = path
-    total = sum(e.get('size', 0) for row, es in plans if row['title_id'] not in reused
-                for e in es)
+            if (path / 'manifest.json').is_file():
+                reused[title] = path
+            else:
+                require(path == out / (title + '.partial') and
+                        os.path.lexists(out / (title + '.partial.json')),
+                        'resume requires a completed manifest or transfer journal: ' + title)
+        if title not in reused:
+            jp = out / (title + '.partial.json')
+            binding = {'kind': 'backup', 'source': source_identity or identity(v.root),
+                       'output': str(out), 'title': title,
+                       'inventory': fingerprint([stable_entry(e) for e in es])}
+            j = Journal(jp, binding, resume=resume, interval=checkpoint, inspect=True)
+            journals[title] = j
+    total = sum(e['size'] - journals[row['title_id']].offset(e['path'], e['size'])
+                for row, es in plans if row['title_id'] not in reused
+                for e in es if e['type'] == 'file')
     library_bytes = sum(e.get('size', 0) for _, es in plans for e in es)
     if progress:
         progress.log(f'backup plan: {len(plans)} titles, {amount(library_bytes)} payload, '
@@ -455,6 +474,10 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
                 require(not os.path.lexists(out / title), 'archive appeared during resume')
                 stage.rename(out / title)
                 sync_dir(out)
+            stale = out / (title + '.partial.json')
+            if stale.exists():
+                stale.unlink()
+                sync_dir(out)
             reports.append({'title_id': title, 'files': sum(e['type'] == 'file' for e in es),
                             'bytes': sum(e.get('size', 0) for e in es), 'status': 'reused-verified'})
             update_library(out)
@@ -465,13 +488,26 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
             continue
         if progress:
             progress.phase(f'{title} copy', title_bytes)
-        stage.mkdir(mode=0o700)
+        journal = journals[title]
+        if not journal.exists:
+            journal.save()
+        stage.mkdir(mode=0o700, exist_ok=journal.exists)
+        require(stage.is_dir() and not stage.is_symlink(), 'unsafe staging directory')
+        sync_dir(out)
         fs = stage / 'filesystem'
-        fs.mkdir(mode=0o700)
+        fs.mkdir(mode=0o700, exist_ok=journal.exists)
+        require(fs.is_dir() and not fs.is_symlink(), 'unsafe staging filesystem')
+        sync_dir(stage)
+        stage_volume = Volume(fs)
         for e in es:
             dest = fs / e['path']
+            existing = stage_volume.path(e['path'], missing=True)
             if e['type'] == 'directory':
-                dest.mkdir(mode=0o700)
+                if existing is None:
+                    dest.mkdir(mode=0o700)
+                    sync_dir(dest.parent)
+                else:
+                    require(journal.exists and existing.is_dir(), 'unexpected stage directory')
             else:
                 source = v.path(e['path'])
                 s = source.stat()
@@ -480,7 +516,7 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
                 # verify_archive below hashes every staged file before publication.
                 # Avoid reading the same payload twice; retain copy-time hash and fsync.
                 e['sha256'] = copy_file(source, dest, progress=progress, label=e['path'],
-                                        readback=False)
+                                        readback=False, journal=journal, size=e['size'])
                 require(source.stat().st_mtime_ns == e['mtime_ns'] and
                         dest.stat().st_size == e['size'], 'source changed since inventory')
         if progress:
@@ -504,6 +540,7 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
         require(not os.path.lexists(out / title), 'archive appeared during backup')
         stage.rename(out / title)
         sync_dir(out)
+        journal.remove()
         reports.append({'title_id': title, 'files': sum(e['type'] == 'file' for e in es),
                         'bytes': sum(e.get('size', 0) for e in es), 'status': 'verified'})
         # Index is advisory; independently published manifests are authoritative.
@@ -741,7 +778,9 @@ def set_attrs(path, entry):
     os.utime(path, ns=(entry['atime_ns'], entry['mtime_ns']), follow_symlinks=False)
 
 
-def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=None, readback=False):
+def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=None,
+            readback=False, resume=False, checkpoint=DEFAULT_INTERVAL,
+            journal_path=None, destination_identity=None):
     if progress:
         progress.log('restore: validating manifests and metadata; payload SHA-256 checked during copy')
     v = Volume(output)
@@ -785,27 +824,54 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
             owners = [task_owner(PDB.parse(read_small(v,p))) for p in pair]
             require(task_root(rel)==rel and owners[0]==owners[1] and owners[0][0] not in selected_ids,
                     'conflicting or ambiguous destination BGFT task: ' + rel)
+    journal_path = Path(journal_path) if journal_path is not None else v.root.with_name(v.root.name + '.psstorage-restore.json')
+    separate(v.root, journal_path.resolve())
+    binding = {'kind': 'restore', 'destination': destination_identity or identity(v.root),
+               'archives': [[str(p), fingerprint(m)] for p,m in selected]}
+    journal = Journal(journal_path, binding, resume=resume, interval=checkpoint, inspect=True)
+    owned_dirs = set(journal.data['directories'])
+    require(owned_dirs <= dirs.keys() and journal.data['files'].keys() <= files.keys(),
+            'journal paths outside restore plan')
     newdirs = {}
     for rel,e in dirs.items():
         existing = v.path(rel,missing=True)
         if existing is not None:
-            require(e['role']=='parent' and existing.is_dir(), 'destination title path exists: ' + rel)
+            require(existing.is_dir() and (e['role']=='parent' or rel in owned_dirs),
+                    'destination title path exists: ' + rel)
+            if rel in owned_dirs:
+                newdirs[rel]=e
+                require(all(child in dirs or child in files for child in v.children(rel)),
+                        'unplanned destination content: ' + rel)
         else:
+            require(not journal.exists or rel in owned_dirs, 'preexisting parent disappeared: ' + rel)
             newdirs[rel]=e
     for rel,(fs,e,raw) in files.items():
-        require(v.path(rel,missing=True) is None, 'destination file exists: ' + rel)
+        existing = v.path(rel,missing=True)
+        if existing is not None:
+            require(journal.record(rel) is not None and existing.is_file(),
+                    'destination file exists: ' + rel)
         if 'hardlink_to' in e:
             target = files.get(e['hardlink_to'])
             require(target and raw is None and target[2] is None, 'unsafe hardlink restoration')
+            require(not rel.lower().endswith(('.pkg','.pfs')) or
+                    e['hardlink_to'].lower().endswith(('.pkg','.pfs')),
+                    'payload hardlink target must be payload')
     # Conservative capacity bound, including fragment rounding, directories and
     # indirect blocks. The driver remains authoritative for actual ENOSPC.
     st = os.statvfs(v.root)
     unit = max(st.f_frsize, 8192)
     size = sum(((len(raw) if raw is not None else e['size'])+unit-1)//unit*unit
                for fs,e,raw in files.values())
-    required = size + (size//100) + (len(newdirs)+len(files)+1)*65536
+    remaining = 0
+    for rel,(_,e,raw) in files.items():
+        length = len(raw) if raw is not None else e['size']
+        digest = hashlib.sha256(raw).hexdigest() if raw is not None else e['sha256']
+        offset = journal.offset(rel, length, digest)
+        remaining += ((length+unit-1)//unit - offset//unit)*unit
+    missing = sum(v.path(rel,missing=True) is None for rel in list(newdirs)+list(files))
+    required = remaining + (remaining//100) + (missing+1)*65536
     require(required <= st.f_bavail*st.f_frsize, 'insufficient conservative restore capacity')
-    require(not st.f_files or len(newdirs)+len(files)<=st.f_favail, 'insufficient free inodes')
+    require(not st.f_files or missing<=st.f_favail, 'insufficient free inodes')
     report = {'titles': sorted(selected_ids), 'files': len(files), 'bytes': size,
               'verification': 'streaming-sha256+readback' if readback else 'streaming-sha256',
               'omitted_transfer_evidence': sorted(set(skipped)),
@@ -815,16 +881,23 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     if dry_run:
         return {**report, 'status':'dry-run'}
     require(sync is not None, 'restore requires a filesystem flush callback')
+    require(journal_path.parent.stat().st_dev != v.dev or destination_identity is None,
+            'restore journal must be on host storage')
+    if not journal.exists:
+        journal.data['directories'] = sorted(newdirs)
+        journal.save()
     # Payload first, registration metadata last; create directories with
     # temporary permissions and restore their attributes after all writes.
     try:
         if progress:
             progress.log(f'restore: creating {len(newdirs)} directories')
         for rel,e in sorted(newdirs.items(),key=lambda x:x[0].count('/')):
-            (v.root/rel).mkdir(mode=0o700)
+            if v.path(rel,missing=True) is None:
+                (v.root/rel).mkdir(mode=0o700)
+        sync()
         def priority(item):
             rel,(fs,e,raw)=item
-            return ('hardlink_to' in e, not rel.lower().endswith(('.pkg','.pfs')), rel)
+            return (not rel.lower().endswith(('.pkg','.pfs')), 'hardlink_to' in e, rel)
         expected={}
         if progress:
             progress.phase('restore copy + streaming SHA-256', sum(len(raw) if raw is not None else e['size']
@@ -832,11 +905,28 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
         for rel,(fs,e,raw) in sorted(files.items(),key=priority):
             path=v.root/rel
             if 'hardlink_to' in e:
-                os.link(v.path(e['hardlink_to']), path, follow_symlinks=False)
+                target = v.path(e['hardlink_to'])
+                require(journal.record(e['hardlink_to']) and journal.record(e['hardlink_to'])['complete'],
+                        'hardlink target not durable: ' + rel)
+                rec = journal.record(rel)
+                if rec is None:
+                    require(not os.path.lexists(path), 'unowned hardlink: ' + rel)
+                    rec = {'size': e['size'], 'expected': e['sha256'], 'offset': 0,
+                           'sha256': hashlib.sha256(b'').hexdigest(), 'complete': False, 'inode': None}
+                    journal.data['files'][rel] = rec
+                    journal.save()
+                if not os.path.lexists(path):
+                    require(not rec['complete'], 'completed hardlink missing: ' + rel)
+                    os.link(target, path, follow_symlinks=False)
+                require(path.stat().st_ino == target.stat().st_ino, 'hardlink changed: ' + rel)
+                sync()
+                rec.update(offset=e['size'], sha256=e['sha256'], complete=True, inode=target.stat().st_ino)
+                journal.save()
                 expected[rel]=e['sha256']
             else:
                 digest=hashlib.sha256(raw).hexdigest() if raw is not None else e['sha256']
-                copy_file(fs.path(rel),path,digest,raw=raw,progress=progress,label=rel,readback=False)
+                copy_file(fs.path(rel),path,digest,raw=raw,progress=progress,label=rel,readback=False,
+                          journal=journal,size=len(raw) if raw is not None else e['size'],sync=sync)
                 require(path.stat().st_size == (len(raw) if raw is not None else e['size']),
                         'destination size mismatch: ' + rel)
                 set_attrs(path,e)
@@ -882,9 +972,10 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
         # registrations remain untouched; the preflight rejects selected-title tasks.
         if progress:
             progress.log('restore complete; native validation required')
+        journal.remove()
         return {**report,'status':'restored','native_validation':'required'}
     except Exception as exc:
-        raise RuntimeError('restore incomplete; discard or inspect disposable clone: '+str(exc)) from exc
+        raise RuntimeError('restore incomplete; resume only on the same healthy disposable clone: '+str(exc)) from exc
 
 
 @contextmanager
@@ -909,6 +1000,8 @@ def managed(source, writable=False):
             check()
             manager.run('sync','-f',root)
             check()
+        flush.backing = Path(state['source']).resolve(strict=True)
+        flush.identity = identity(flush.backing)
         yield root,flush
         check()
 
@@ -921,8 +1014,11 @@ def command(args):
     if op=='restore':
         with managed(args.output,writable=True) as (root,flush):
             return restore(args.source,root,args.titles,dry_run=args.dry_run,sync=flush,
-                           progress=progress,readback=args.readback)
-    with managed(args.source) as (root,_):
+                           progress=progress,readback=args.readback,resume=args.resume,
+                           checkpoint=args.checkpoint_mib*1024**2,
+                           journal_path=flush.backing.with_name(flush.backing.name+'.psstorage-restore.json'),
+                           destination_identity=flush.identity)
+    with managed(args.source) as (root,flush):
         if op=='list':
             return discover(root)
         require(not args.all or not args.titles,'--all conflicts with explicit title IDs')
@@ -934,4 +1030,5 @@ def command(args):
             progress.log('backup: acquiring archive output lock')
         with manager.backup_locked(args.output):
             return backup(root,args.output,args.titles,dry_run=args.dry_run,
-                          resume=args.resume,progress=progress)
+                          resume=args.resume,progress=progress,
+                          checkpoint=args.checkpoint_mib*1024**2,source_identity=flush.identity)

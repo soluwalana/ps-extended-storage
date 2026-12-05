@@ -46,11 +46,13 @@ def management(argv):
         if op in ('backup', 'restore'):
             a.add_argument('--output', required=True)
             a.add_argument('--dry-run', action='store_true')
+            a.add_argument('--checkpoint-mib', type=int, default=256, help='durable transfer checkpoint interval in MiB (default: 256)')
         if op == 'restore':
+            a.add_argument('--resume', action='store_true', help='continue a journaled restore on the same image')
             a.add_argument('--readback', action='store_true', help='also hash destination files once after flushing')
         if op == 'backup':
             a.add_argument('--all', action='store_true')
-            a.add_argument('--resume', action='store_true', help='verify/reuse completed archives; migrate a fully published legacy index without rehashing')
+            a.add_argument('--resume', action='store_true', help='resume durable partial files, verify completed archives, or migrate a legacy library index')
         a.add_argument('--json', action='store_true', help='machine-readable output (default)')
     args = p.parse_args(argv)
     try:

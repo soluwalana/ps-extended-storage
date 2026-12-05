@@ -19,8 +19,8 @@ TITLE.partial only after full archive readback and manifest verification.
 Backup hashes source bytes while copying, fsyncs each staged file, then
 hashes each destination file once during mandatory archive verification.
 There is no redundant immediate destination readback on backup. Existing
-archives and partial directories are never overwritten. Delete or
-retain an incomplete staging directory manually before retrying.
+archives are never overwritten. Journaled incomplete staging directories can
+be continued with `--resume`; unjournaled partial stages must be moved aside.
 All output is JSON; restore progress is on stderr.
 
 SF1 confirms both PS4 and PS5 application paths, PS4 PlayGo content-ID
@@ -85,8 +85,7 @@ moves, not copy-only backup.
 Sony allocation accounting and durable unmount are the Rust driver's
 responsibility. This Python implementation does not write raw inode 3
 or superblocks. Native acceptance is not established by file-level
-verification. File-level partial-copy resume, automated physical restore, and exhaustive DLC
-association are deferred. Do not claim successful native compatibility
+verification. Automated physical restore and exhaustive DLC association are deferred. Do not claim successful native compatibility
 until the driver and console validation are completed.
 
 ## Sparse split ranges and recovery
@@ -102,8 +101,8 @@ manifests against the source inventory and every source/archive SHA-256,
 then publishes verified complete stages and copies missing titles. This avoids
 recopying a completed stage rejected by an earlier validator. Incomplete
 stages without a manifest still require manual recovery or relocation;
-no file-level partial-copy resume is implemented. Dry-run reports reuse
-candidates without hashing their full payloads.
+journaled stages without a manifest now support partial-file resume. Dry-run
+reports reuse candidates without hashing their full payloads.
 
 ## Transfer progress
 
@@ -152,3 +151,32 @@ one-time migration returns `index-updated` and `not-repeated`; it does
 not copy or hash package payloads or claim fresh verification. Normal
 resume on schema-2 libraries, new copies, or complete partial stages
 still verifies hashes. Use `verify` for a fresh archival integrity check.
+
+
+## Durable transfer checkpoints
+
+New backup and restore operations automatically journal progress. Default
+interval is 256 MiB; change with `--checkpoint-mib N`. Resume using the same
+command with `--resume`. Backup journals live beside TITLE.partial as
+TITLE.partial.json. Restore journals live beside the raw backing image
+as IMAGE.psstorage-restore.json, not on SonyUFS or in /run. The journal
+is bound to the source inventory/manifests and backing identity.
+A checkpoint is saved atomically only after file fsync and directory or
+managed-volume synchronization. A durable creation intent precedes
+creation of each file. Completed files reuse the recorded SHA-256 and
+inode/size under the exclusive offline storage assumption; optional
+destination readback remains available. A resumed partial file rehashes
+both source and destination prefixes, compares the saved prefix digest,
+discards any uncommitted suffix, then writes only the remaining bytes.
+The journal is retained on interruption and removed only after successful
+archive publication or restore final flush/attribute checks.
+
+Restore must use the same disposable image, not a replacement clone. A
+clean remount must pass the driver's existing mount audit; a dirty image
+is not repaired or made writable by resume. Do not attach a partially
+restored image to the console. No adoption of old unjournaled partial
+files. A failed stream hash leaves a resumable journal but the source
+must be corrected before retrying; mismatched durable prefixes are rejected
+rather than silently rewritten. Completed backup archives continue to
+receive full verification on ordinary resume. Backup publication still
+performs the mandatory archive hash pass.
