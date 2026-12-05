@@ -271,6 +271,95 @@ class TitleTests(unittest.TestCase):
         self.assertEqual(PDB.parse((self.dst/PLAY).read_bytes()).fields,((1,b'opaque'),))
         self.assertEqual(len(result['detached_playgo_references']),1)
 
+    def test_interrupted_backup_resumes_partial_file(self):
+        from psstorage import titles
+        from psstorage.transfer import Journal
+        original_save = Journal.save
+        def interrupt(j):
+            rec = j.record('user/app/'+MAG+'/app.pkg')
+            if rec and rec['offset'] == 8 and not rec['complete']:
+                raise KeyboardInterrupt()
+            original_save(j)
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg=='backup must be on separate host storage' else original_require(ok,msg)):
+            with patch.object(Journal,'save',interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    backup(self.src,self.out,[MAG],checkpoint=4)
+            jp=self.out/(MAG+'.partial.json')
+            self.assertEqual(json.loads(jp.read_text())['files']['user/app/'+MAG+'/app.pkg']['offset'],4)
+            stage=self.out/(MAG+'.partial')/'filesystem/user/app'/MAG/'app.pkg'
+            self.assertEqual(stage.read_bytes(),b'opaque-p')
+            self.assertEqual(backup(self.src,self.out,[MAG],resume=True,checkpoint=4)['status'],'complete')
+            self.assertEqual(verify(self.out)['status'],'verified')
+            self.assertFalse(jp.exists())
+
+    def test_interrupted_restore_resumes_partial_file(self):
+        from psstorage import titles
+        from psstorage.transfer import Journal
+        original_save = Journal.save
+        def interrupt(j):
+            rec = j.record('user/app/'+MAG+'/app.pkg')
+            if rec and rec['offset']==8 and not rec['complete']:
+                raise KeyboardInterrupt()
+            original_save(j)
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg in ('backup must be on separate host storage',
+                                'archive must be on separate host storage') else original_require(ok,msg)):
+            backup(self.src,self.out,[MAG])
+            with patch.object(Journal,'save',interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    restore(self.out,self.dst,sync=lambda:None,checkpoint=4)
+            jp=self.dst.with_name(self.dst.name+'.psstorage-restore.json')
+            self.assertEqual(json.loads(jp.read_text())['files']['user/app/'+MAG+'/app.pkg']['offset'],4)
+            pkg=self.dst/'user/app'/MAG/'app.pkg'
+            inode=pkg.stat().st_ino
+            self.assertEqual(pkg.read_bytes(),b'opaque-p')
+            with self.assertRaisesRegex(ValueError,'use --resume'):
+                restore(self.out,self.dst,sync=lambda:None)
+            result=restore(self.out,self.dst,sync=lambda:None,resume=True,checkpoint=4)
+            self.assertEqual(result['status'],'restored')
+            self.assertEqual(pkg.stat().st_ino,inode)
+            self.assertEqual(pkg.read_bytes(),b'opaque-payload')
+            self.assertFalse(jp.exists())
+            self.assertFalse((self.dst/TASK).exists())
+            self.assertEqual(PDB.parse((self.dst/PLAY).read_bytes()).fields,((1,b'opaque'),))
+
+    def test_checkpoint_rejects_corrupt_prefix_and_changed_binding(self):
+        from psstorage.transfer import Journal
+        source=self.src/'user/app'/MAG/'app.pkg'
+        dest=self.dst/'file'
+        jp=self.dst.parent/'journal.json'
+        binding={'kind':'test'}
+        j=Journal(jp,binding,interval=4)
+        save=j.save
+        def interrupt():
+            rec=j.record('file')
+            if rec and rec['offset']==8:
+                raise KeyboardInterrupt()
+            save()
+        with patch.object(j,'save',interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                j.copy(source,dest,'file',source.stat().st_size)
+        with self.assertRaisesRegex(ValueError,'another transfer'):
+            Journal(jp,{'kind':'different'},resume=True)
+        dest.write_bytes(b'X'+dest.read_bytes()[1:])
+        with self.assertRaisesRegex(ValueError,'prefix hash mismatch'):
+            Journal(jp,binding,resume=True,interval=4).copy(source,dest,'file',source.stat().st_size)
+
+    def test_checkpoint_completed_file_reuse(self):
+        from psstorage.transfer import Journal
+        source=self.src/'user/app'/MAG/'app.pkg'
+        dest=self.dst/'file'
+        jp=self.dst.parent/'journal.json'
+        j=Journal(jp,{'kind':'test'},interval=4)
+        digest=j.copy(source,dest,'file',source.stat().st_size)
+        size=source.stat().st_size
+        before=dest.stat()
+        with patch('psstorage.transfer.os.open',side_effect=AssertionError('unexpected file read')):
+            self.assertEqual(Journal(jp,{'kind':'test'},resume=True).copy(source,dest,'file',size),digest)
+        self.assertEqual(dest.stat().st_ino,before.st_ino)
+        self.assertEqual(dest.stat().st_mtime_ns,before.st_mtime_ns)
+
     def test_restore_streams_once_and_rejects_same_size_corruption(self):
         from psstorage import titles
         with patch.object(titles,'require',side_effect=lambda ok,msg:
