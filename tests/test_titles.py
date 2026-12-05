@@ -163,6 +163,43 @@ class TitleTests(unittest.TestCase):
         for word in ('copy app.pkg', 'readback app.pkg', 'MiB/s', 'phase ETA', '100.0%', 'test copy complete'):
             self.assertIn(word, log)
 
+    def test_backup_hashes_each_staged_file_once(self):
+        from collections import Counter
+        from psstorage import titles
+        from io import StringIO
+        from psstorage.progress import Progress
+        stream = StringIO()
+        progress = Progress(stream=stream)
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg=='backup must be on separate host storage' else original_require(ok,msg)), \
+             patch.object(titles,'hash_file',wraps=titles.hash_file) as hashed:
+            report=backup(self.src,self.out,[MAG],progress=progress)
+        self.assertEqual(report['status'],'complete')
+        calls=Counter(str(c.args[0]) for c in hashed.call_args_list)
+        self.assertEqual(len(calls),report['titles'][0]['files'])
+        self.assertTrue(all(n==1 for n in calls.values()))
+        self.assertIn('CUSA02421 copy complete',stream.getvalue())
+        self.assertIn('CUSA02421 archive verification complete',stream.getvalue())
+        self.assertNotIn('copy + readback',stream.getvalue())
+
+    def test_backup_final_verification_rejects_corrupt_staged_copy(self):
+        from psstorage import titles
+        original_copy=titles.copy_file
+        def corrupt_after_copy(source,dest,*args,**kwargs):
+            digest=original_copy(source,dest,*args,**kwargs)
+            self.assertFalse(kwargs['readback'])
+            if dest.name=='app.pkg':
+                raw=dest.read_bytes()
+                dest.write_bytes(bytes([raw[0]^1])+raw[1:])
+            return digest
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg=='backup must be on separate host storage' else original_require(ok,msg)), \
+             patch.object(titles,'copy_file',side_effect=corrupt_after_copy):
+            with self.assertRaisesRegex(ValueError,'archive integrity failure'):
+                backup(self.src,self.out,[MAG])
+        self.assertFalse((self.out/MAG).exists())
+        self.assertTrue((self.out/(MAG+'.partial')).exists())
+
     def test_dry_run(self):
         self.assertEqual(backup(self.src,self.out,[MAG],dry_run=True)['status'],'dry-run')
         self.assertFalse(self.out.exists())

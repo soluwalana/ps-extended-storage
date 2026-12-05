@@ -15,7 +15,11 @@ sudo .venv/bin/psstorage backup --source /mnt/ps5 --output /mnt/devdrive/ps5-bac
 Backup is copy-only. Source should be mounted read-only; if a writable
 source is used it must be offline and exclusive. Do not use the console
 or another writer during operations. Archives are published from
-TITLE.partial only after readback and manifest verification. Existing
+TITLE.partial only after full archive readback and manifest verification.
+Backup hashes source bytes while copying, fsyncs each staged file, then
+hashes each destination file once during mandatory archive verification.
+There is no redundant immediate destination readback on backup; restore
+retains its existing immediate and final readback checks. Existing
 archives and partial directories are never overwritten. Delete or
 retain an incomplete staging directory manually before retrying.
 All output is JSON; restore progress is on stderr.
@@ -73,7 +77,7 @@ moves, not copy-only backup.
 Sony allocation accounting and durable unmount are the Rust driver's
 responsibility. This Python implementation does not write raw inode 3
 or superblocks. Native acceptance is not established by file-level
-verification. Resume, automated physical restore, and exhaustive DLC
+verification. File-level partial-copy resume, automated physical restore, and exhaustive DLC
 association are deferred. Do not claim successful native compatibility
 until the driver and console validation are completed.
 

@@ -218,7 +218,9 @@ def hash_file(path, *, progress=None, label=None, action='hash'):
     return h.hexdigest()
 
 
-def copy_file(source, dest, expected=None, raw=None, *, progress=None, label=None):
+def copy_file(source, dest, expected=None, raw=None, *, progress=None, label=None,
+              readback=True):
+    """Hash and fsync a copy; defer readback only if a mandatory later audit follows."""
     h = hashlib.sha256()
     with dest.open('xb') as out:
         if raw is not None:
@@ -250,7 +252,9 @@ def copy_file(source, dest, expected=None, raw=None, *, progress=None, label=Non
         os.fsync(out.fileno())
     digest = h.hexdigest()
     require(expected is None or digest == expected, 'source hash mismatch: ' + str(source))
-    require(hash_file(dest, progress=progress, label=label, action='readback') == digest, 'readback hash mismatch: ' + str(dest))
+    if readback:
+        require(hash_file(dest, progress=progress, label=label, action='readback') == digest,
+                'readback hash mismatch: ' + str(dest))
     return digest
 
 
@@ -397,7 +401,7 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
                              f'{amount(completed_bytes)}/{amount(library_bytes)} published')
             continue
         if progress:
-            progress.phase(f'{title} copy + readback', 2 * title_bytes)
+            progress.phase(f'{title} copy', title_bytes)
         stage.mkdir(mode=0o700)
         fs = stage / 'filesystem'
         fs.mkdir(mode=0o700)
@@ -410,7 +414,10 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
                 s = source.stat()
                 require(s.st_size == e['size'] and s.st_mtime_ns == e['mtime_ns'],
                         'source changed since inventory: ' + e['path'])
-                e['sha256'] = copy_file(source, dest, progress=progress, label=e['path'])
+                # verify_archive below hashes every staged file before publication.
+                # Avoid reading the same payload twice; retain copy-time hash and fsync.
+                e['sha256'] = copy_file(source, dest, progress=progress, label=e['path'],
+                                        readback=False)
                 require(source.stat().st_mtime_ns == e['mtime_ns'] and
                         dest.stat().st_size == e['size'], 'source changed since inventory')
         if progress:
