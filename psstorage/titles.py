@@ -221,13 +221,13 @@ def hash_file(path, *, progress=None, label=None, action='hash'):
 
 def copy_file(source, dest, expected=None, raw=None, *, progress=None, label=None,
               readback=True):
-    """Hash and fsync a copy; defer readback only if a mandatory later audit follows."""
+    """Hash and fsync a copy, optionally verifying destination bytes by readback."""
     h = hashlib.sha256()
     with dest.open('xb') as out:
         if raw is not None:
             if progress:
                 progress.start_file('copy', label or source, len(raw))
-            out.write(raw)
+            require(out.write(raw) == len(raw), 'short destination write')
             h.update(raw)
             if progress:
                 progress.advance(len(raw))
@@ -238,7 +238,7 @@ def copy_file(source, dest, expected=None, raw=None, *, progress=None, label=Non
                 if progress:
                     progress.start_file('copy', label or source, before.st_size)
                 while data := inp.read(CHUNK):
-                    out.write(data)
+                    require(out.write(data) == len(data), 'short destination write')
                     h.update(data)
                     if progress:
                         progress.advance(len(data))
@@ -605,7 +605,8 @@ def verify_package_json(rel, data, by_path):
                 'missing/wrong-size consolidated PS4 package: '+rel)
 
 
-def verify_archive(path, expected_title=None, *, progress=None):
+def verify_archive(path, expected_title=None, *, progress=None, hash_payload=True):
+    """Validate archive structure; optionally hash every archived file."""
     path = Path(path)
     require(path.is_dir() and not path.is_symlink(), 'invalid title archive')
     require({p.name for p in path.iterdir()} == {'manifest.json', 'filesystem'},
@@ -621,7 +622,7 @@ def verify_archive(path, expected_title=None, *, progress=None):
     for e in manifest['entries']:
         validate_entry(e, title, by_path)
     require(by_path, 'empty archive')
-    if progress:
+    if progress and hash_payload:
         progress.phase(f'{title} archive verification', sum(e.get('size', 0) for e in by_path.values()))
     for rel, e in by_path.items():
         if e['role'] == 'parent':
@@ -630,10 +631,13 @@ def verify_archive(path, expected_title=None, *, progress=None):
         p = fs.path(rel)
         require(p.is_dir() == (e['type'] == 'directory'), 'object type mismatch: ' + rel)
         if e['type'] == 'file':
-            require(p.stat().st_size == e['size'] and hash_file(p, progress=progress, label=rel, action='archive hash') == e['sha256'],
-                    'archive integrity failure: ' + rel)
+            require(p.stat().st_size == e['size'], 'archive integrity failure: ' + rel)
+            if hash_payload:
+                require(hash_file(p, progress=progress, label=rel, action='archive hash') == e['sha256'],
+                        'archive integrity failure: ' + rel)
             if rel.endswith('.pdb'):
                 raw = read_small(fs, rel)
+                require(hashlib.sha256(raw).hexdigest() == e['sha256'], 'archive metadata hash mismatch: ' + rel)
                 if raw:
                     pdb = PDB.parse(raw)
                     if e['role'] == 'transfer-evidence':
@@ -642,6 +646,7 @@ def verify_archive(path, expected_title=None, *, progress=None):
                     require(rel.endswith('/f0.pdb'), 'unexpected empty PDB')
             if rel.endswith(('/app.json', '/patch.json')):
                 raw = read_small(fs, rel)
+                require(hashlib.sha256(raw).hexdigest() == e['sha256'], 'archive metadata hash mismatch: ' + rel)
                 data = json.loads(raw)
                 verify_package_json(rel, data, by_path)
                 expected = data.get('playgoChunkCrcHashValue')
@@ -673,12 +678,12 @@ def verify_archive(path, expected_title=None, *, progress=None):
     for task in {task_root(p) for p,e in by_path.items() if e['role']=='transfer-evidence'}:
         require(task and set(p for p in by_path if p.startswith(task+'/')) ==
                 {task+'/d0.pdb',task+'/d1.pdb'}, 'incomplete BGFT evidence pair')
-    if progress:
+    if progress and hash_payload:
         progress.finish_phase()
     return manifest
 
 
-def archives(source, titles=(), *, progress=None):
+def archives(source, titles=(), *, progress=None, hash_payload=True):
     root = safe_host_dir(source)
     if os.path.lexists(root / 'manifest.json'):
         require(not titles or set(titles) == {root.name}, 'requested title differs from archive')
@@ -691,8 +696,9 @@ def archives(source, titles=(), *, progress=None):
     result = []
     for index, p in enumerate(paths, 1):
         if progress:
-            progress.log(f'verify title {index}/{len(paths)} {p.name}')
-        result.append((p, verify_archive(p, progress=progress)))
+            action = 'verify' if hash_payload else 'preflight'
+            progress.log(f'{action} title {index}/{len(paths)} {p.name}')
+        result.append((p, verify_archive(p, progress=progress, hash_payload=hash_payload)))
     return result
 
 
@@ -709,6 +715,7 @@ def prepared_pdb(fs, e):
     if not rel.endswith('.pdb') or not e['size']:
         return None
     raw = read_small(fs, rel)
+    require(hashlib.sha256(raw).hexdigest() == e['sha256'], 'archive metadata hash mismatch: ' + rel)
     pdb = PDB.parse(raw)
     refs = pdb.values(REF_FIELD)
     require(not any(TASK_REF in value and key != REF_FIELD for key,value in pdb.fields),
@@ -734,11 +741,11 @@ def set_attrs(path, entry):
     os.utime(path, ns=(entry['atime_ns'], entry['mtime_ns']), follow_symlinks=False)
 
 
-def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=None):
+def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=None, readback=False):
     if progress:
-        progress.log('restore: validating source archives')
+        progress.log('restore: validating manifests and metadata; payload SHA-256 checked during copy')
     v = Volume(output)
-    selected = archives(source, titles, progress=progress)
+    selected = archives(source, titles, progress=progress, hash_payload=False)
     if progress:
         progress.log('restore: checking destination conflicts and available space')
     selected_ids = {m['title_id'] for _,m in selected}
@@ -800,6 +807,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     require(required <= st.f_bavail*st.f_frsize, 'insufficient conservative restore capacity')
     require(not st.f_files or len(newdirs)+len(files)<=st.f_favail, 'insufficient free inodes')
     report = {'titles': sorted(selected_ids), 'files': len(files), 'bytes': size,
+              'verification': 'streaming-sha256+readback' if readback else 'streaming-sha256',
               'omitted_transfer_evidence': sorted(set(skipped)),
               'detached_playgo_references': modified,
               'unsupported_xattrs': [e['path'] for e in dirs.values() if e['xattrs'] is None]+
@@ -819,7 +827,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
             return ('hardlink_to' in e, not rel.lower().endswith(('.pkg','.pfs')), rel)
         expected={}
         if progress:
-            progress.phase('restore copy + readback', 2 * sum(len(raw) if raw is not None else e['size']
+            progress.phase('restore copy + streaming SHA-256', sum(len(raw) if raw is not None else e['size']
                            for _,e,raw in files.values() if 'hardlink_to' not in e))
         for rel,(fs,e,raw) in sorted(files.items(),key=priority):
             path=v.root/rel
@@ -828,23 +836,29 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                 expected[rel]=e['sha256']
             else:
                 digest=hashlib.sha256(raw).hexdigest() if raw is not None else e['sha256']
-                copy_file(fs.path(rel),path,digest,raw=raw,progress=progress,label=rel)
+                copy_file(fs.path(rel),path,digest,raw=raw,progress=progress,label=rel,readback=False)
+                require(path.stat().st_size == (len(raw) if raw is not None else e['size']),
+                        'destination size mismatch: ' + rel)
                 set_attrs(path,e)
                 expected[rel]=digest
             if progress and progress.verbose:
                 progress.log('restored '+rel)
         if progress:
             progress.finish_phase()
-            progress.log('restore: flushing filesystem before final verification')
-        # Verify before final timestamps so readback does not alter restored atime.
+            progress.log('restore: flushing filesystem after streaming verification')
         sync()
+        # Optional single post-flush readback; default verifies only bytes
+        # streamed from the archive, not the physical destination contents.
+        if readback:
+            if progress:
+                progress.phase('restore final readback', sum(len(raw) if raw is not None else e['size']
+                               for _,e,raw in files.values()))
+            for rel,digest in expected.items():
+                require(hash_file(v.path(rel),progress=progress,label=rel,action='destination hash')==digest,
+                        'restore readback mismatch: '+rel)
+            if progress:
+                progress.finish_phase()
         if progress:
-            progress.phase('restore final readback', sum(len(raw) if raw is not None else e['size']
-                           for _,e,raw in files.values()))
-        for rel,digest in expected.items():
-            require(hash_file(v.path(rel),progress=progress,label=rel,action='destination hash')==digest,'restore readback mismatch: '+rel)
-        if progress:
-            progress.finish_phase()
             progress.log('restore: applying final timestamps and directory attributes')
         for rel,(fs,e,raw) in files.items():
             path=v.path(rel)
@@ -906,7 +920,8 @@ def command(args):
         return verify(args.source,args.titles,progress=progress)
     if op=='restore':
         with managed(args.output,writable=True) as (root,flush):
-            return restore(args.source,root,args.titles,dry_run=args.dry_run,sync=flush,progress=progress)
+            return restore(args.source,root,args.titles,dry_run=args.dry_run,sync=flush,
+                           progress=progress,readback=args.readback)
     with managed(args.source) as (root,_):
         if op=='list':
             return discover(root)

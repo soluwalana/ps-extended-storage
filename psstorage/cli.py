@@ -46,6 +46,8 @@ def management(argv):
         if op in ('backup', 'restore'):
             a.add_argument('--output', required=True)
             a.add_argument('--dry-run', action='store_true')
+        if op == 'restore':
+            a.add_argument('--readback', action='store_true', help='also hash destination files once after flushing')
         if op == 'backup':
             a.add_argument('--all', action='store_true')
             a.add_argument('--resume', action='store_true', help='verify/reuse completed archives; migrate a fully published legacy index without rehashing')

@@ -271,6 +271,38 @@ class TitleTests(unittest.TestCase):
         self.assertEqual(PDB.parse((self.dst/PLAY).read_bytes()).fields,((1,b'opaque'),))
         self.assertEqual(len(result['detached_playgo_references']),1)
 
+    def test_restore_streams_once_and_rejects_same_size_corruption(self):
+        from psstorage import titles
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg in ('backup must be on separate host storage',
+                                'archive must be on separate host storage') else original_require(ok,msg)):
+            backup(self.src,self.out,[MAG])
+            with patch.object(titles,'hash_file',side_effect=AssertionError('unexpected full hash pass')):
+                result=restore(self.out,self.dst,sync=lambda:None)
+            self.assertEqual(result['verification'],'streaming-sha256')
+            dest2=self.dst.parent/'dest2'
+            dest2.mkdir()
+            p=self.out/MAG/'filesystem/user/app'/MAG/'app.pkg'
+            raw=p.read_bytes()
+            p.write_bytes(bytes([raw[0]^1])+raw[1:])
+            with patch.object(titles,'hash_file',side_effect=AssertionError('unexpected full hash pass')):
+                with self.assertRaisesRegex(RuntimeError,'source hash mismatch'):
+                    restore(self.out,dest2,sync=lambda:None)
+
+    def test_restore_optional_single_destination_readback(self):
+        from psstorage import titles
+        from collections import Counter
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg in ('backup must be on separate host storage',
+                                'archive must be on separate host storage') else original_require(ok,msg)):
+            backup(self.src,self.out,[MAG])
+            with patch.object(titles,'hash_file',wraps=titles.hash_file) as hashed:
+                result=restore(self.out,self.dst,sync=lambda:None,readback=True)
+        self.assertEqual(result['verification'],'streaming-sha256+readback')
+        paths=Counter(str(call.args[0]) for call in hashed.call_args_list)
+        self.assertEqual(len(paths),result['files'])
+        self.assertTrue(all(n==1 and p.startswith(str(self.dst)+'/') for p,n in paths.items()))
+
     def test_corrupt_archive(self):
         from psstorage import titles
         with patch.object(titles,'require',side_effect=lambda ok,msg:

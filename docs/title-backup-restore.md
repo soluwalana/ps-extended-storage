@@ -18,8 +18,7 @@ or another writer during operations. Archives are published from
 TITLE.partial only after full archive readback and manifest verification.
 Backup hashes source bytes while copying, fsyncs each staged file, then
 hashes each destination file once during mandatory archive verification.
-There is no redundant immediate destination readback on backup; restore
-retains its existing immediate and final readback checks. Existing
+There is no redundant immediate destination readback on backup. Existing
 archives and partial directories are never overwritten. Delete or
 retain an incomplete staging directory manually before retrying.
 All output is JSON; restore progress is on stderr.
@@ -54,9 +53,18 @@ sudo .venv/bin/psstorage umount /mnt/ps5
 ```
 
 Omit title IDs to restore all archives. A direct TITLE archive path
-also works. Preflight verifies all selected archives, detects conflicts,
-and checks conservative space/inode requirements. Writes use exclusive
-file creation, package-first ordering, readback SHA-256 and flushes.
+also works. Preflight validates manifest structure, inventory, file sizes,
+small parsed metadata hashes and semantics, destination conflicts and
+conservative space/inode requirements. Large payloads are not hashed in
+preflight. Each copied file is streamed once, compared against its archived
+SHA-256, and fsynced. Transformed PDBs are checked against the archived
+original digest before rewriting. Writes use exclusive file creation and
+package-first ordering. By default no destination payload readback is done;
+use `restore --readback` for one additional post-flush destination hash pass.
+Streaming verification detects corrupt source bytes during copying but does
+not independently prove destination contents. Use `verify` to audit the
+complete archive, including evidence and redundant hardlink copies not used
+by restore. A dry-run is structural preflight, not a full hash verification.
 On failure discard or inspect the clone; no automatic rollback.
 Do not restore onto physical media directly. Run independent raw
 metadata verification after unmount before any native testing.
