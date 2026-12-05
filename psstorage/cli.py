@@ -27,6 +27,12 @@ def management(argv):
     sub.add_parser('status', help='list managed mounts')
     a = sub.add_parser('umount', aliases=['unmount'], help='release managed mount and backing devices')
     a.add_argument('target')
+    a = sub.add_parser('bgft-cleanup', help='inspect or finalize completed title transfer tasks')
+    a.add_argument('--source', required=True, help='managed SonyUFS mountpoint')
+    a.add_argument('titles', nargs='+', help='explicit completed title IDs')
+    a.add_argument('--apply', action='store_true', help='write changes to disposable image')
+    a.add_argument('--destination-verified', action='store_true', help='confirm destination was independently verified and flushed')
+    a.add_argument('--evidence-dir', help='new host directory for original PDB evidence')
     args = p.parse_args(argv)
     try:
         if args.command == 'info':
@@ -38,6 +44,11 @@ def management(argv):
                       file=sys.stderr)
             result = manager.mount(args.source, args.target, args.fuse_bin, args.allow_other,
                                    read_write=args.read_write)
+        elif args.command == 'bgft-cleanup':
+            from .bgft import managed_cleanup
+            result = managed_cleanup(args.source, args.titles, apply=args.apply,
+                                     destination_verified=args.destination_verified,
+                                     evidence_dir=args.evidence_dir)
         elif args.command == 'status':
             result = manager.status()
         else:
@@ -51,10 +62,10 @@ def management(argv):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount'):
+    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'bgft-cleanup'):
         return management(sys.argv[1:])
     if len(sys.argv) == 1 or sys.argv[1] in ('-h', '--help'):
-        print('Management: psstorage {info,mount,status,umount} --help')
+        print('Management: psstorage {info,mount,status,umount,bgft-cleanup} --help')
         print('Diagnostics: psstorage SOURCE {probe,sample} --help')
         if len(sys.argv) == 1:
             return
