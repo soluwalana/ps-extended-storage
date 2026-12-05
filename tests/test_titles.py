@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from psstorage.bgft import PDB, REF_FIELD, TASK_REF
-from psstorage.titles import discover, backup, verify, restore
+from psstorage.titles import discover, backup, verify, restore, verify_package_json
 
 MAG='CUSA02421'
 PS5='PPSA01325'
@@ -48,6 +48,23 @@ class TitleTests(unittest.TestCase):
         self.assertTrue(rows[0]['patch'])
         self.assertIn('system_data/priv/appmeta/'+MAG,rows[0]['roots'])
         self.assertEqual(rows[0]['transfer_tasks'],[TASK])
+
+    def test_native_package_inventory(self):
+        ps4='user/app/'+MAG
+        data={'numberOfSplitFiles':2,'originalFileSize':20,
+              'pieces':[{'fileOffset':0,'fileSize':10,'url':'https://example.invalid/a'},
+                        {'fileOffset':10,'fileSize':10,'url':'https://example.invalid/b'}]}
+        verify_package_json(ps4+'/app.json',data,{ps4+'/app.pkg':{'type':'file','size':20}})
+        with self.assertRaises(ValueError):
+            verify_package_json(ps4+'/app.json',data,{})
+        ps5='ps5/user/app/'+PS5
+        data['pieces'][0]['url']='app_01.pkg'
+        data['pieces'][1]['url']='app_02.pkg'
+        rows={ps5+'/'+p:{'type':'file','size':10} for p in ('app_01.pkg','app_02.pkg')}
+        verify_package_json(ps5+'/app.json',data,rows)
+        del rows[ps5+'/app_02.pkg']
+        with self.assertRaises(ValueError):
+            verify_package_json(ps5+'/app.json',data,rows)
 
     def test_dry_run(self):
         self.assertEqual(backup(self.src,self.out,[MAG],dry_run=True)['status'],'dry-run')

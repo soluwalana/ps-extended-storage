@@ -343,7 +343,8 @@ def validate_entry(e, title, by_path):
                 rel in (t+'/d0.pdb', t+'/d1.pdb') and e['type'] == 'file'),
                 'invalid transfer evidence path')
     else:
-        require(e['type'] == 'directory', 'parent must be a directory')
+        require(e['type'] == 'directory' and rel_owner(rel) is None and task_root(rel) is None,
+                'parent must be a shared namespace directory')
     parent = str(Path(rel).parent)
     if parent != '.':
         require(parent in by_path and by_path[parent]['type'] == 'directory',
@@ -358,6 +359,42 @@ def validate_entry(e, title, by_path):
                     ('sha256', 'size', 'mode', 'uid', 'gid', 'mtime_ns', 'xattrs')),
                     'invalid hardlink relation')
     by_path[rel] = e
+
+
+def verify_package_json(rel, data, by_path):
+    """Check observed native JSON layouts; do not fetch URLs or decrypt packages."""
+    require(isinstance(data, dict), 'invalid package JSON')
+    pieces = data.get('pieces')
+    require(isinstance(pieces, list) and pieces and
+            data.get('numberOfSplitFiles') == len(pieces) and
+            type(data.get('originalFileSize')) is int,
+            'invalid package piece inventory: ' + rel)
+    cursor = 0
+    for piece in sorted(pieces, key=lambda p: p['fileOffset']):
+        require(type(piece['fileOffset']) is int and piece['fileOffset'] == cursor and
+                type(piece['fileSize']) is int and piece['fileSize'] > 0,
+                'gap/overlap in package JSON: ' + rel)
+        cursor += piece['fileSize']
+    require(cursor == data['originalFileSize'], 'package piece size mismatch: ' + rel)
+    parent = rel.rsplit('/', 1)[0]
+    basename = rel.rsplit('/',1)[1].removesuffix('.json')
+    if parent.startswith('ps5/'):
+        # SF1 PS5 app.json uses local split names, not source URLs.
+        names = set()
+        for piece in pieces:
+            name = piece['url']
+            require(isinstance(name,str) and re.fullmatch(r'[A-Za-z0-9_.-]+\.pkg',name)
+                    and name not in names, 'unsupported PS5 package piece: '+rel)
+            names.add(name)
+            e = by_path.get(parent+'/'+name, {})
+            require(e.get('type')=='file' and e.get('size')==piece['fileSize'],
+                    'missing/wrong-size PS5 package piece: '+name)
+    else:
+        # SF1 PS4 app/patch.json records download/disc pieces, consolidated
+        # into a single app.pkg/patch.pkg on external storage.
+        e = by_path.get(parent+'/'+basename+'.pkg', {})
+        require(e.get('type')=='file' and e.get('size')==cursor,
+                'missing/wrong-size consolidated PS4 package: '+rel)
 
 
 def verify_archive(path, expected_title=None):
@@ -393,9 +430,10 @@ def verify_archive(path, expected_title=None):
                         require(task_owner(pdb)[0] == title, 'foreign BGFT task evidence')
                 else:
                     require(rel.endswith('/f0.pdb'), 'unexpected empty PDB')
-            if rel.endswith('/app.json'):
+            if rel.endswith(('/app.json', '/patch.json')):
                 raw = read_small(fs, rel)
                 data = json.loads(raw)
+                verify_package_json(rel, data, by_path)
                 expected = data.get('playgoChunkCrcHashValue')
                 if expected is not None:
                     crc = rel.rsplit('/', 1)[0] + '/app.crc'
@@ -456,6 +494,8 @@ def prepared_pdb(fs, e):
     raw = read_small(fs, rel)
     pdb = PDB.parse(raw)
     refs = pdb.values(REF_FIELD)
+    require(not any(TASK_REF in value and key != REF_FIELD for key,value in pdb.fields),
+            'unsupported embedded task reference: ' + rel)
     if not refs:
         return None
     parts = rel.split('/')
@@ -515,7 +555,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None):
             require({p.rsplit('/',1)[1] for p in pair} == {'d0.pdb','d1.pdb'},
                     'unknown existing BGFT task: ' + rel)
             owners = [task_owner(PDB.parse(read_small(v,p))) for p in pair]
-            require(owners[0]==owners[1] and owners[0][0] not in selected_ids,
+            require(task_root(rel)==rel and owners[0]==owners[1] and owners[0][0] not in selected_ids,
                     'conflicting or ambiguous destination BGFT task: ' + rel)
     newdirs = {}
     for rel,e in dirs.items():
