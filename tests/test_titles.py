@@ -1,0 +1,329 @@
+import os
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from psstorage.bgft import PDB, REF_FIELD, TASK_REF
+from psstorage.titles import discover, backup, verify, restore, verify_package_json
+
+MAG='CUSA02421'
+PS5='PPSA01325'
+CONTENT='UP4139-CUSA02421_00-MAMA02GP40000003'
+TASK='user/bgft/task/10000001'
+PLAY='user/playgo/app/'+CONTENT+'/00/d1.pdb'
+
+
+class TitleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base=Path(self.tmp.name)
+        self.src=base/'src'
+        self.src.mkdir()
+        self.out=base/'archives'
+        self.dst=base/'dst'
+        self.dst.mkdir()
+        self.put('user/app/'+MAG+'/app.pkg',b'opaque-payload')
+        self.put('user/patch/'+MAG+'/patch.pkg',b'patch')
+        self.put('user/addcont/'+MAG+'/DLC/addcont.pkg',b'dlc')
+        self.put('system_data/priv/appmeta/'+MAG+'/disc_info.dat',b'disc')
+        self.put('ps5/user/app/'+PS5+'/app.pkg',b'ps5')
+        self.put('ps5/system_data/priv/appmeta/'+PS5+'/disc_info.dat',b'disc5')
+        self.put(PLAY,PDB(1,((REF_FIELD,TASK_REF+b'10000001'),(1,b'opaque'))).encode())
+        self.put('user/playgo/app/'+CONTENT+'/00/f0.pdb',b'')
+        raw=PDB(0,((0x7c,MAG.encode()),(0x74,CONTENT.encode()),(0x69,b'Magicka'))).encode()
+        self.put(TASK+'/d0.pdb',raw)
+        self.put(TASK+'/d1.pdb',raw)
+
+    def put(self,rel,raw):
+        p=self.src/rel
+        p.parent.mkdir(parents=True,exist_ok=True)
+        p.write_bytes(raw)
+
+    def test_discovery(self):
+        rows=discover(self.src)['titles']
+        self.assertEqual([r['title_id'] for r in rows],[MAG,PS5])
+        self.assertTrue(rows[0]['dlc'])
+        self.assertTrue(rows[0]['patch'])
+        self.assertIn('system_data/priv/appmeta/'+MAG,rows[0]['roots'])
+        self.assertEqual(rows[0]['transfer_tasks'],[TASK])
+
+    def test_ps5_native_title_fields(self):
+        content = b'IP9100-PPSA01325_00-PREINMASTER00000'
+        parent = 'ps5/user/app/'+PS5
+        for file, name in (('d0.pdb', b'Old title'), ('d1.pdb', b"ASTRO's PLAYROOM")):
+            self.put(parent+'/'+file,
+                     PDB(1, ((0xf4241, content), (0xf424d, name))).encode())
+        self.put('ps5/user/addcont/'+PS5+'/DLC/d1.pdb',
+                 PDB(1, ((0xf4241, content), (0xf424d, b'DLC name'))).encode())
+        row = next(r for r in discover(self.src)['titles'] if r['title_id']==PS5)
+        self.assertEqual(row['display_name'], "ASTRO's PLAYROOM")
+        self.assertEqual(row['content_ids'], [content.decode()])
+        self.assertEqual(row['warnings'], [])
+
+    def test_ps5_title_fallback_and_identity(self):
+        parent = 'ps5/user/app/'+PS5
+        self.put(parent+'/d0.pdb', PDB(1, (
+            (0xf4241, b'IP9100-PPSA01325_00-PREINMASTER00000'),
+            (0xf424d, b'Fallback name'))).encode())
+        self.put(parent+'/d1.pdb', PDB(1, (
+            (0xf4241, b'UP9000-PPSA13196_00-STELLARBLADE0000'),
+            (0xf424d, b'Wrong title'))).encode())
+        row = next(r for r in discover(self.src)['titles'] if r['title_id']==PS5)
+        self.assertEqual(row['display_name'], 'Fallback name')
+        self.assertEqual(len(row['content_ids']), 1)
+        self.assertTrue(row['warnings'])
+
+    def test_native_package_inventory(self):
+        ps4='user/app/'+MAG
+        data={'numberOfSplitFiles':2,'originalFileSize':20,
+              'pieces':[{'fileOffset':0,'fileSize':10,'url':'https://example.invalid/a'},
+                        {'fileOffset':10,'fileSize':10,'url':'https://example.invalid/b'}]}
+        verify_package_json(ps4+'/app.json',data,{ps4+'/app.pkg':{'type':'file','size':20}})
+        with self.assertRaises(ValueError):
+            verify_package_json(ps4+'/app.json',data,{})
+        ps5='ps5/user/app/'+PS5
+        data['pieces'][0]['url']='app_01.pkg'
+        data['pieces'][1]['url']='app_02.pkg'
+        rows={ps5+'/'+p:{'type':'file','size':10} for p in ('app_01.pkg','app_02.pkg')}
+        verify_package_json(ps5+'/app.json',data,rows)
+        del rows[ps5+'/app_02.pkg']
+        with self.assertRaises(ValueError):
+            verify_package_json(ps5+'/app.json',data,rows)
+
+    def test_sparse_ps5_package_ranges(self):
+        parent='ps5/user/app/'+PS5
+        ranges=[(69330403328,123338752),(0,65536),(65536,40052850688),
+                (69275615232,54788096),(40052916224,1179582464),
+                (41232498688,1174208512),(51510378496,65536),
+                (52675411968,65536),(52675674112,65536),(52675805184,65536),
+                (52675870720,65536),(52675936256,65536),
+                (52676001792,15003353088),(67679354880,1596260352)]
+        pieces=[{'fileOffset':o,'fileSize':n,'url':f'app_{i:02}.pkg'}
+                for i,(o,n) in enumerate(ranges)]
+        data={'numberOfSplitFiles':14,'originalFileSize':69453742080,'pieces':pieces}
+        rows={parent+'/'+p['url']:{'type':'file','size':p['fileSize']} for p in pieces}
+        verify_package_json(parent+'/app.json',data,rows)
+        pieces[2]['fileOffset']=0
+        with self.assertRaisesRegex(ValueError,'overlap'):
+            verify_package_json(parent+'/app.json',data,rows)
+        pieces[2]['fileOffset']=65536
+        pieces[0]['fileOffset']+=1
+        with self.assertRaisesRegex(ValueError,'exceeds'):
+            verify_package_json(parent+'/app.json',data,rows)
+        pieces[0]['fileOffset']-=1
+        del rows[parent+'/'+pieces[0]['url']]
+        with self.assertRaisesRegex(ValueError,'missing'):
+            verify_package_json(parent+'/app.json',data,rows)
+
+    def test_library_index_collision_and_legacy_resume_migration(self):
+        from psstorage import titles
+        parent = 'ps5/user/app/'+PS5
+        self.put(parent+'/d1.pdb', PDB(1, (
+            (0xf4241, b'IP9100-PPSA01325_00-PREINMASTER00000'),
+            (0xf424d, b'Magicka'))).encode())
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg=='backup must be on separate host storage' else original_require(ok,msg)):
+            backup(self.src,self.out)
+            index = self.out/'library.json'
+            expected = {'schema_version': 2, 'titles': {'Magicka': [MAG, PS5]}}
+            self.assertEqual(json.loads(index.read_text()), expected)
+            index.write_text(json.dumps({'schema_version':1,'titles':[MAG,PS5]}))
+            original = (self.out/MAG/'manifest.json').read_bytes()
+            with patch.object(titles,'copy_file',side_effect=AssertionError('unexpected copy')), \
+                 patch.object(titles,'hash_file',side_effect=AssertionError('unexpected payload hash')):
+                result = backup(self.src,self.out,resume=True)
+            self.assertEqual(result['status'],'index-updated')
+            self.assertEqual(result['verification'],'not-repeated')
+            self.assertEqual(json.loads(index.read_text()),expected)
+            self.assertEqual((self.out/MAG/'manifest.json').read_bytes(),original)
+
+    def test_library_index_unknown_name_and_partial_excluded(self):
+        from psstorage import titles
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg=='backup must be on separate host storage' else original_require(ok,msg)):
+            backup(self.src,self.out)
+        (self.out/'CUSA99999.partial').mkdir()
+        index = titles.update_library(self.out)
+        self.assertEqual(index['titles'], {'Magicka': [MAG], PS5: [PS5]})
+
+    def test_resume_complete_stage_and_archive(self):
+        from psstorage import titles
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg=='backup must be on separate host storage' else original_require(ok,msg)):
+            backup(self.src,self.out)
+            (self.out/PS5).rename(self.out/(PS5+'.partial'))
+            with patch.object(titles,'copy_file',side_effect=AssertionError('unexpected copy')):
+                result=backup(self.src,self.out,resume=True)
+            self.assertEqual([r['status'] for r in result['titles']],
+                             ['reused-verified','reused-verified'])
+            self.assertFalse((self.out/(PS5+'.partial')).exists())
+            self.assertEqual(verify(self.out)['status'],'verified')
+            (self.out/PS5/'filesystem/ps5/user/app'/PS5/'app.pkg').write_bytes(b'bad')
+            with self.assertRaises(ValueError):
+                backup(self.src,self.out,resume=True)
+
+    def test_preflight_rejects_missing_piece_before_copy(self):
+        import json
+        parent='ps5/user/app/'+PS5
+        self.put(parent+'/app.json',json.dumps({
+            'numberOfSplitFiles':1,'originalFileSize':3,
+            'pieces':[{'fileOffset':0,'fileSize':3,'url':'missing.pkg'}]}).encode())
+        with self.assertRaisesRegex(ValueError,'missing'):
+            backup(self.src,self.out,dry_run=True)
+        self.assertFalse(self.out.exists())
+
+    def test_progress_copy_and_hash(self):
+        from io import StringIO
+        from psstorage.progress import Progress
+        from psstorage.titles import copy_file, hash_file
+        stream = StringIO()
+        progress = Progress(stream=stream, verbose=True, interval=0)
+        source = self.src/'user/app'/MAG/'app.pkg'
+        dest = self.dst/'test.pkg'
+        size = source.stat().st_size
+        progress.phase('test copy', 2*size)
+        digest = copy_file(source, dest, progress=progress, label='app.pkg')
+        self.assertEqual(progress.phase_done, 2*size)
+        progress.finish_phase()
+        progress.phase('test verification', size)
+        self.assertEqual(hash_file(dest, progress=progress), digest)
+        self.assertEqual(progress.phase_done, size)
+        log = stream.getvalue()
+        for word in ('copy app.pkg', 'readback app.pkg', 'MiB/s', 'phase ETA', '100.0%', 'test copy complete'):
+            self.assertIn(word, log)
+
+    def test_backup_hashes_each_staged_file_once(self):
+        from collections import Counter
+        from psstorage import titles
+        from io import StringIO
+        from psstorage.progress import Progress
+        stream = StringIO()
+        progress = Progress(stream=stream)
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg=='backup must be on separate host storage' else original_require(ok,msg)), \
+             patch.object(titles,'hash_file',wraps=titles.hash_file) as hashed:
+            report=backup(self.src,self.out,[MAG],progress=progress)
+        self.assertEqual(report['status'],'complete')
+        calls=Counter(str(c.args[0]) for c in hashed.call_args_list)
+        self.assertEqual(len(calls),report['titles'][0]['files'])
+        self.assertTrue(all(n==1 for n in calls.values()))
+        self.assertIn('CUSA02421 copy complete',stream.getvalue())
+        self.assertIn('CUSA02421 archive verification complete',stream.getvalue())
+        self.assertNotIn('copy + readback',stream.getvalue())
+
+    def test_backup_final_verification_rejects_corrupt_staged_copy(self):
+        from psstorage import titles
+        original_copy=titles.copy_file
+        def corrupt_after_copy(source,dest,*args,**kwargs):
+            digest=original_copy(source,dest,*args,**kwargs)
+            self.assertFalse(kwargs['readback'])
+            if dest.name=='app.pkg':
+                raw=dest.read_bytes()
+                dest.write_bytes(bytes([raw[0]^1])+raw[1:])
+            return digest
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg=='backup must be on separate host storage' else original_require(ok,msg)), \
+             patch.object(titles,'copy_file',side_effect=corrupt_after_copy):
+            with self.assertRaisesRegex(ValueError,'archive integrity failure'):
+                backup(self.src,self.out,[MAG])
+        self.assertFalse((self.out/MAG).exists())
+        self.assertTrue((self.out/(MAG+'.partial')).exists())
+
+    def test_dry_run(self):
+        self.assertEqual(backup(self.src,self.out,[MAG],dry_run=True)['status'],'dry-run')
+        self.assertFalse(self.out.exists())
+
+    def test_empty_directory_not_title(self):
+        (self.src/'user/app/CUSA99999').mkdir()
+        self.assertEqual(len(discover(self.src)['titles']),2)
+
+    def test_symlink_rejected(self):
+        (self.src/'user/app'/MAG/'link').symlink_to('/etc/passwd')
+        with self.assertRaises(ValueError):
+            discover(self.src)
+
+    def test_backup_verify_restore(self):
+        # In unit tests all roots share one temporary host filesystem.
+        # Emulate distinct mounts without bypassing the path/type checks.
+        from psstorage import titles
+        real_stat=Path.stat
+        src,dst=self.src,self.dst
+        def stat_with_device(path,*a,**kw):
+            s=real_stat(path,*a,**kw)
+            # Volume checks compare directory and file lstat st_dev, so use
+            # a separate unit-test hook only at the host separation check.
+            return s
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg in ('backup must be on separate host storage',
+                                'archive must be on separate host storage') else
+                original_require(ok,msg)):
+            self.assertEqual(backup(self.src,self.out)['status'],'complete')
+            self.assertEqual(verify(self.out)['status'],'verified')
+            result=restore(self.out,self.dst,sync=lambda:None)
+        self.assertEqual(result['status'],'restored')
+        self.assertEqual((self.dst/'user/app'/MAG/'app.pkg').read_bytes(),b'opaque-payload')
+        self.assertEqual((self.dst/'ps5/user/app'/PS5/'app.pkg').read_bytes(),b'ps5')
+        self.assertFalse((self.dst/TASK).exists())
+        self.assertTrue((self.out/MAG/'filesystem'/TASK/'d0.pdb').exists())
+        self.assertEqual(PDB.parse((self.dst/PLAY).read_bytes()).fields,((1,b'opaque'),))
+        self.assertEqual(len(result['detached_playgo_references']),1)
+
+    def test_restore_streams_once_and_rejects_same_size_corruption(self):
+        from psstorage import titles
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg in ('backup must be on separate host storage',
+                                'archive must be on separate host storage') else original_require(ok,msg)):
+            backup(self.src,self.out,[MAG])
+            with patch.object(titles,'hash_file',side_effect=AssertionError('unexpected full hash pass')):
+                result=restore(self.out,self.dst,sync=lambda:None)
+            self.assertEqual(result['verification'],'streaming-sha256')
+            dest2=self.dst.parent/'dest2'
+            dest2.mkdir()
+            p=self.out/MAG/'filesystem/user/app'/MAG/'app.pkg'
+            raw=p.read_bytes()
+            p.write_bytes(bytes([raw[0]^1])+raw[1:])
+            with patch.object(titles,'hash_file',side_effect=AssertionError('unexpected full hash pass')):
+                with self.assertRaisesRegex(RuntimeError,'source hash mismatch'):
+                    restore(self.out,dest2,sync=lambda:None)
+
+    def test_restore_optional_single_destination_readback(self):
+        from psstorage import titles
+        from collections import Counter
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg in ('backup must be on separate host storage',
+                                'archive must be on separate host storage') else original_require(ok,msg)):
+            backup(self.src,self.out,[MAG])
+            with patch.object(titles,'hash_file',wraps=titles.hash_file) as hashed:
+                result=restore(self.out,self.dst,sync=lambda:None,readback=True)
+        self.assertEqual(result['verification'],'streaming-sha256+readback')
+        paths=Counter(str(call.args[0]) for call in hashed.call_args_list)
+        self.assertEqual(len(paths),result['files'])
+        self.assertTrue(all(n==1 and p.startswith(str(self.dst)+'/') for p,n in paths.items()))
+
+    def test_corrupt_archive(self):
+        from psstorage import titles
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg=='backup must be on separate host storage' else original_require(ok,msg)):
+            backup(self.src,self.out,[MAG])
+        (self.out/MAG/'filesystem/user/app'/MAG/'app.pkg').write_bytes(b'corrupt')
+        with self.assertRaises(ValueError):
+            verify(self.out)
+
+    def test_conflict_preflight(self):
+        from psstorage import titles
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg in ('backup must be on separate host storage',
+                                'archive must be on separate host storage') else original_require(ok,msg)):
+            backup(self.src,self.out,[MAG])
+            (self.dst/'user/app'/MAG).mkdir(parents=True)
+            with self.assertRaises(ValueError):
+                restore(self.out,self.dst,sync=lambda:None)
+        self.assertEqual(list((self.dst/'user/app'/MAG).iterdir()),[])
+
+from psstorage.titles import require as original_require
+
+if __name__=='__main__':
+    unittest.main()

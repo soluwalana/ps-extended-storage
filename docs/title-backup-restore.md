@@ -1,0 +1,154 @@
+# Title backup and restore (experimental)
+
+Implemented file-level title discovery and directory archives. Commands use
+exact managed mounts, and require root when accessing those mounts. Verify
+works independently on host archives without root or console access.
+
+```sh
+sudo .venv/bin/psstorage list --source /mnt/ps5
+sudo .venv/bin/psstorage backup --source /mnt/ps5 --output /mnt/devdrive/ps5-backups --all
+sudo .venv/bin/psstorage backup --source /mnt/ps5 --output /mnt/devdrive/ps5-backups CUSA02421
+.venv/bin/psstorage verify --source /mnt/devdrive/ps5-backups
+.venv/bin/psstorage verify --source /mnt/devdrive/ps5-backups/CUSA02421
+```
+
+Backup is copy-only. Source should be mounted read-only; if a writable
+source is used it must be offline and exclusive. Do not use the console
+or another writer during operations. Archives are published from
+TITLE.partial only after full archive readback and manifest verification.
+Backup hashes source bytes while copying, fsyncs each staged file, then
+hashes each destination file once during mandatory archive verification.
+There is no redundant immediate destination readback on backup. Existing
+archives and partial directories are never overwritten. Delete or
+retain an incomplete staging directory manually before retrying.
+All output is JSON; restore progress is on stderr.
+
+SF1 confirms both PS4 and PS5 application paths, PS4 PlayGo content-ID
+directories, system-side PlayGo and system_data/priv/appmeta disc
+metadata. Include observed title-scoped application, patch, DLC,
+appmeta and PlayGo trees in both namespaces. Unassociated entries are
+reported, not silently associated. The DLC layout is supported when
+title IDs/content IDs appear directly under the known roots, not
+claimed exhaustive for all titles. Human-readable names may be absent.
+File bytes, original relative paths, ownership, permissions, timestamps,
+xattrs when available, and intra-title hardlink relationships are in the
+manifest. Directory staging does not require host ownership to match the
+Sony volume. Unsupported xattr reads are recorded as null. Cross-title
+hardlinks are not reconstructed. Package authenticity is not verified.
+
+## Restore
+
+Use a separate disposable writable image, explicitly selecting the
+PS5 profile with the research driver:
+
+```sh
+sudo --preserve-env=PS_DRIVE_KEY .venv/bin/psstorage mount \
+    /mnt/devdrive/ps5-restore.img /mnt/ps5 --rw --profile ps5 \
+    --fuse-bin /path/to/fuse-ufs-bin
+sudo .venv/bin/psstorage restore --source /mnt/devdrive/ps5-backups \
+    --output /mnt/ps5 CUSA02421 --dry-run
+sudo .venv/bin/psstorage restore --source /mnt/devdrive/ps5-backups \
+    --output /mnt/ps5 CUSA02421
+sudo .venv/bin/psstorage umount /mnt/ps5
+```
+
+Omit title IDs to restore all archives. A direct TITLE archive path
+also works. Preflight validates manifest structure, inventory, file sizes,
+small parsed metadata hashes and semantics, destination conflicts and
+conservative space/inode requirements. Large payloads are not hashed in
+preflight. Each copied file is streamed once, compared against its archived
+SHA-256, and fsynced. Transformed PDBs are checked against the archived
+original digest before rewriting. Writes use exclusive file creation and
+package-first ordering. By default no destination payload readback is done;
+use `restore --readback` for one additional post-flush destination hash pass.
+Streaming verification detects corrupt source bytes during copying but does
+not independently prove destination contents. Use `verify` to audit the
+complete archive, including evidence and redundant hardlink copies not used
+by restore. A dry-run is structural preflight, not a full hash verification.
+On failure discard or inspect the clone; no automatic rollback.
+Do not restore onto physical media directly. Run independent raw
+metadata verification after unmount before any native testing.
+
+### BGFT policy
+
+Archive original transfer task PDBs without alteration. Restore does
+not replay task directories. Remove only the known single task-path
+field from PS4 PlayGo version-1 PDBs, recomputing CRC32C, preserving
+other fields and archived originals. Unknown reference forms fail
+preflight. Existing destination tasks for selected titles block
+restore. This avoids replaying transfer logs (SG and SH evidence).
+Native recognition of restored installed titles without BGFT tasks
+remains an experimental validation requirement. Valid unrelated tasks
+are not removed. The separate bgft-cleanup finalizer is for completed
+moves, not copy-only backup.
+
+Sony allocation accounting and durable unmount are the Rust driver's
+responsibility. This Python implementation does not write raw inode 3
+or superblocks. Native acceptance is not established by file-level
+verification. File-level partial-copy resume, automated physical restore, and exhaustive DLC
+association are deferred. Do not claim successful native compatibility
+until the driver and console validation are completed.
+
+## Sparse split ranges and recovery
+
+PS5 package JSON may describe disjoint logical ranges within the original
+package, as observed in PPSA03208 (14 pieces, 10,268,901,376 bytes of gaps).
+Validate nonoverlap, bounds, unique local filenames and actual piece sizes;
+never synthesize omitted bytes. PS4 consolidated package checks remain strict.
+Package inventory checks run in preflight for every selected title.
+
+`backup --resume` verifies existing published archives and complete staging
+manifests against the source inventory and every source/archive SHA-256,
+then publishes verified complete stages and copies missing titles. This avoids
+recopying a completed stage rejected by an earlier validator. Incomplete
+stages without a manifest still require manual recovery or relocation;
+no file-level partial-copy resume is implemented. Dry-run reports reuse
+candidates without hashing their full payloads.
+
+## Transfer progress
+
+Backup, resume, verify and restore emit timestamped progress lines to stderr
+by default. Stdout remains the final machine-readable JSON. Progress identifies
+preflight, title number, filename, copy, readback, verification, flush and
+publication phases. Long file transfers report bytes, percent, average MiB/s
+and approximate phase ETA every two seconds while chunks are advancing. Phase
+bytes count actual logical I/O passes (copy + readback counts twice), whereas
+published library bytes count each title once. Use `--verbose` for every small
+file, or `--quiet` for no progress. A stalled read or fsync cannot produce a
+chunk update; the preceding phase/file message identifies the operation.
+
+## Concurrent operations
+
+List, backup and dry-run BGFT inspection acquire shared leases on their
+canonical mountpoints. Restore, applied BGFT cleanup, mount and unmount
+take exclusive leases on the affected mountpoint. Unrelated mounts may
+operate independently. The global registry lock is used briefly to check
+source conflicts and reserve a record, allocate loop devices, or snapshot
+status. Reservations are published before device inspection and startup;
+an in-progress record blocks conflicting writable aliases. Status may
+observe an in-progress mount or teardown. Backup additionally serializes
+writers to the same canonical output directory.
+
+Lock ordering: mountpoint lease before registry or archive-output lock.
+Never unlink lock files. Mountpoint leases survive unmount/remount.
+These are cooperative locks for managed commands, not protection against
+external raw writes, manual unmounts or older psstorage processes.
+Before switching to this lock protocol, finish or stop all running
+psstorage commands using older code; existing idle managed mounts do
+not need remounting. Do not mix old and new command versions.
+
+### Library index schema 2
+
+`library.json` now maps display names to sorted lists of title IDs,
+sorted case-insensitively by name. Duplicate names retain all IDs;
+missing/blank display names use the ID as fallback. Individual title
+manifests retain schema 1. Published manifests are the authoritative
+source for the advisory index; partial directories are excluded.
+
+On `backup --resume`, if a schema-1 list index exists and every selected
+title is already published, compare the current source inventory with
+the existing manifests and atomically migrate only the index. This
+one-time migration returns `index-updated` and `not-repeated`; it does
+not copy or hash package payloads or claim fresh verification. Normal
+resume on schema-2 libraries, new copies, or complete partial stages
+still verifies hashes. Use `verify` for a fresh archival integrity check.
