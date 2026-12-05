@@ -21,6 +21,7 @@ def management(argv):
     a = sub.add_parser('mount', help='mount an image or block device (read-only by default)')
     a.add_argument('source'); a.add_argument('target')
     a.add_argument('--fuse-bin', help='path to upstream fuse-ufs binary')
+    a.add_argument('--profile', choices=['ps5'], help='explicit experimental SonyUFS profile')
     a.add_argument('--rw', '--read-write', dest='read_write', action='store_true',
                    help='EXPERIMENTAL: permit writes to a disposable image only')
     a.add_argument('--allow-other', action='store_true', help='allow other users subject to original permissions')
@@ -33,6 +34,17 @@ def management(argv):
     a.add_argument('--apply', action='store_true', help='write changes to disposable image')
     a.add_argument('--destination-verified', action='store_true', help='confirm destination was independently verified and flushed')
     a.add_argument('--evidence-dir', help='new host directory for original PDB evidence')
+    for op in ('list', 'backup', 'verify', 'restore'):
+        a = sub.add_parser(op, help=op + ' title archives')
+        a.add_argument('--source', required=True)
+        if op != 'list':
+            a.add_argument('titles', nargs='*')
+        if op in ('backup', 'restore'):
+            a.add_argument('--output', required=True)
+            a.add_argument('--dry-run', action='store_true')
+        if op == 'backup':
+            a.add_argument('--all', action='store_true')
+        a.add_argument('--json', action='store_true', help='machine-readable output (default)')
     args = p.parse_args(argv)
     try:
         if args.command == 'info':
@@ -43,7 +55,10 @@ def management(argv):
                 print('WARNING: experimental UFS writes can corrupt the image; use a disposable clone.',
                       file=sys.stderr)
             result = manager.mount(args.source, args.target, args.fuse_bin, args.allow_other,
-                                   read_write=args.read_write)
+                                   read_write=args.read_write, **({'profile': args.profile} if args.profile else {}))
+        elif args.command in ('list', 'backup', 'verify', 'restore'):
+            from .titles import command
+            result = command(args)
         elif args.command == 'bgft-cleanup':
             from .bgft import managed_cleanup
             result = managed_cleanup(args.source, args.titles, apply=args.apply,
@@ -55,17 +70,17 @@ def management(argv):
             manager.unmount(args.target)
             result = {'unmounted': args.target}
         print(json.dumps(result, indent=2))
-    except (OSError, ValueError, EOFError, RuntimeError, ImportError) as e:
+    except (OSError, ValueError, EOFError, RuntimeError, ImportError, KeyError, TypeError) as e:
         p.exit(1, f'error: {e}\n')
     except KeyboardInterrupt:
         p.exit(130, 'interrupted\n')
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'bgft-cleanup'):
+    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore'):
         return management(sys.argv[1:])
     if len(sys.argv) == 1 or sys.argv[1] in ('-h', '--help'):
-        print('Management: psstorage {info,mount,status,umount,bgft-cleanup} --help')
+        print('Management: psstorage {info,mount,status,umount,bgft-cleanup,list,backup,verify,restore} --help')
         print('Diagnostics: psstorage SOURCE {probe,sample} --help')
         if len(sys.argv) == 1:
             return

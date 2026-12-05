@@ -108,7 +108,9 @@ def cleanup(path, state):
     path.with_suffix('.log').unlink(missing_ok=True)
 
 
-def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False):
+def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False, profile=None):
+    if profile not in (None, 'ps5'):
+        raise ValueError('unsupported filesystem profile')
     source = os.path.realpath(source)
     target = os.path.realpath(target)
     with locked():
@@ -146,7 +148,7 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False)
             key = derive(reader, read_master())
             inspect(reader, key)
         state = {'source': source, 'target': target, 'name': 'psstorage-' + uuid.uuid4().hex,
-                 'loop': None, 'mapped': False, 'mount_id': None, 'read_write': read_write}
+                 'loop': None, 'mapped': False, 'mount_id': None, 'read_write': read_write, 'profile': profile}
         save(path, state)
         try:
             device = source
@@ -173,7 +175,7 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False)
             child = None
             try:
                 with log.open('ab') as output:
-                    child = subprocess.Popen([fuse, '-f', '-o', opts, mapper, target],
+                    child = subprocess.Popen([fuse, *(['--profile', profile] if profile else []), '-f', '-o', opts, mapper, target],
                                              stdin=subprocess.DEVNULL, stdout=output,
                                              stderr=output, start_new_session=True)
                 deadline = time.monotonic() + 15

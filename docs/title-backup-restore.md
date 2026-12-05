@@ -1,0 +1,78 @@
+# Title backup and restore (experimental)
+
+Implemented file-level title discovery and directory archives. Commands use
+exact managed mounts, and require root when accessing those mounts. Verify
+works independently on host archives without root or console access.
+
+```sh
+sudo .venv/bin/psstorage list --source /mnt/ps5
+sudo .venv/bin/psstorage backup --source /mnt/ps5 --output /mnt/devdrive/ps5-backups --all
+sudo .venv/bin/psstorage backup --source /mnt/ps5 --output /mnt/devdrive/ps5-backups CUSA02421
+.venv/bin/psstorage verify --source /mnt/devdrive/ps5-backups
+.venv/bin/psstorage verify --source /mnt/devdrive/ps5-backups/CUSA02421
+```
+
+Backup is copy-only. Source should be mounted read-only; if a writable
+source is used it must be offline and exclusive. Do not use the console
+or another writer during operations. Archives are published from
+TITLE.partial only after readback and manifest verification. Existing
+archives and partial directories are never overwritten. Delete or
+retain an incomplete staging directory manually before retrying.
+All output is JSON; restore progress is on stderr.
+
+SF1 confirms both PS4 and PS5 application paths, PS4 PlayGo content-ID
+directories, system-side PlayGo and system_data/priv/appmeta disc
+metadata. Include observed title-scoped application, patch, DLC,
+appmeta and PlayGo trees in both namespaces. Unassociated entries are
+reported, not silently associated. The DLC layout is supported when
+title IDs/content IDs appear directly under the known roots, not
+claimed exhaustive for all titles. Human-readable names may be absent.
+File bytes, original relative paths, ownership, permissions, timestamps,
+xattrs when available, and intra-title hardlink relationships are in the
+manifest. Directory staging does not require host ownership to match the
+Sony volume. Unsupported xattr reads are recorded as null. Cross-title
+hardlinks are not reconstructed. Package authenticity is not verified.
+
+## Restore
+
+Use a separate disposable writable image, explicitly selecting the
+PS5 profile with the research driver:
+
+```sh
+sudo --preserve-env=PS_DRIVE_KEY .venv/bin/psstorage mount \
+    /mnt/devdrive/ps5-restore.img /mnt/ps5 --rw --profile ps5 \
+    --fuse-bin /path/to/fuse-ufs-bin
+sudo .venv/bin/psstorage restore --source /mnt/devdrive/ps5-backups \
+    --output /mnt/ps5 CUSA02421 --dry-run
+sudo .venv/bin/psstorage restore --source /mnt/devdrive/ps5-backups \
+    --output /mnt/ps5 CUSA02421
+sudo .venv/bin/psstorage umount /mnt/ps5
+```
+
+Omit title IDs to restore all archives. A direct TITLE archive path
+also works. Preflight verifies all selected archives, detects conflicts,
+and checks conservative space/inode requirements. Writes use exclusive
+file creation, package-first ordering, readback SHA-256 and flushes.
+On failure discard or inspect the clone; no automatic rollback.
+Do not restore onto physical media directly. Run independent raw
+metadata verification after unmount before any native testing.
+
+### BGFT policy
+
+Archive original transfer task PDBs without alteration. Restore does
+not replay task directories. Remove only the known single task-path
+field from PS4 PlayGo version-1 PDBs, recomputing CRC32C, preserving
+other fields and archived originals. Unknown reference forms fail
+preflight. Existing destination tasks for selected titles block
+restore. This avoids replaying transfer logs (SG and SH evidence).
+Native recognition of restored installed titles without BGFT tasks
+remains an experimental validation requirement. Valid unrelated tasks
+are not removed. The separate bgft-cleanup finalizer is for completed
+moves, not copy-only backup.
+
+Sony allocation accounting and durable unmount are the Rust driver's
+responsibility. This Python implementation does not write raw inode 3
+or superblocks. Native acceptance is not established by file-level
+verification. Resume, automated physical restore, and exhaustive DLC
+association are deferred. Do not claim successful native compatibility
+until the driver and console validation are completed.
