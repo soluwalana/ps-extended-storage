@@ -49,6 +49,32 @@ class TitleTests(unittest.TestCase):
         self.assertIn('system_data/priv/appmeta/'+MAG,rows[0]['roots'])
         self.assertEqual(rows[0]['transfer_tasks'],[TASK])
 
+    def test_ps5_native_title_fields(self):
+        content = b'IP9100-PPSA01325_00-PREINMASTER00000'
+        parent = 'ps5/user/app/'+PS5
+        for file, name in (('d0.pdb', b'Old title'), ('d1.pdb', b"ASTRO's PLAYROOM")):
+            self.put(parent+'/'+file,
+                     PDB(1, ((0xf4241, content), (0xf424d, name))).encode())
+        self.put('ps5/user/addcont/'+PS5+'/DLC/d1.pdb',
+                 PDB(1, ((0xf4241, content), (0xf424d, b'DLC name'))).encode())
+        row = next(r for r in discover(self.src)['titles'] if r['title_id']==PS5)
+        self.assertEqual(row['display_name'], "ASTRO's PLAYROOM")
+        self.assertEqual(row['content_ids'], [content.decode()])
+        self.assertEqual(row['warnings'], [])
+
+    def test_ps5_title_fallback_and_identity(self):
+        parent = 'ps5/user/app/'+PS5
+        self.put(parent+'/d0.pdb', PDB(1, (
+            (0xf4241, b'IP9100-PPSA01325_00-PREINMASTER00000'),
+            (0xf424d, b'Fallback name'))).encode())
+        self.put(parent+'/d1.pdb', PDB(1, (
+            (0xf4241, b'UP9000-PPSA13196_00-STELLARBLADE0000'),
+            (0xf424d, b'Wrong title'))).encode())
+        row = next(r for r in discover(self.src)['titles'] if r['title_id']==PS5)
+        self.assertEqual(row['display_name'], 'Fallback name')
+        self.assertEqual(len(row['content_ids']), 1)
+        self.assertTrue(row['warnings'])
+
     def test_native_package_inventory(self):
         ps4='user/app/'+MAG
         data={'numberOfSplitFiles':2,'originalFileSize':20,

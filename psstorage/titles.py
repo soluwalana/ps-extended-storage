@@ -109,8 +109,13 @@ def discover(root):
             names = records[0].values(0x69)
             if len(names) == 1:
                 row['display_name'] = names[0].decode('utf-8', errors='replace')
-    # PS5 application metadata may not carry a human-readable title.
+    # PS5 application PDBs use a different field namespace from PS4.
+    # Prefer the base application's d1, then d0; never use DLC display names.
     for row in titles.values():
+        ps5 = row['platform'] == 'PS5'
+        content_key, name_key = (0xf4241, 0xf424d) if ps5 else (0x74, 0x69)
+        app_dir = 'ps5/user/app/' + row['title_id']
+        names_by_path = {}
         for root in row['roots']:
             for p in v.files(root):
                 if p.rsplit('/', 1)[1] not in ('d0.pdb', 'd1.pdb'):
@@ -120,16 +125,30 @@ def discover(root):
                     continue
                 try:
                     parsed = PDB.parse(raw)
-                    for content in parsed.values(0x74):
+                    valid_identity = False
+                    for content in parsed.values(content_key):
                         value = content.decode('ascii')
                         m = CONTENT.fullmatch(value)
                         if m and m[1] == row['title_id']:
                             row['content_ids'].append(value)
-                    names = parsed.values(0x69)
-                    if len(names) == 1 and not row['display_name']:
-                        row['display_name'] = names[0].decode('utf-8', errors='replace')
+                            valid_identity = True
+                    names = parsed.values(name_key)
+                    if len(names) == 1:
+                        name = names[0].decode('utf-8', errors='replace').strip()
+                        if ps5:
+                            if p in (app_dir + '/d0.pdb', app_dir + '/d1.pdb'):
+                                if valid_identity and name:
+                                    names_by_path[p] = name
+                                elif not valid_identity:
+                                    row['warnings'].append(f'{p}: missing or mismatched PS5 content identity')
+                        elif name and not row['display_name']:
+                            row['display_name'] = name
                 except (ValueError, UnicodeError) as exc:
                     row['warnings'].append(f'{p}: {exc}')
+        if ps5:
+            row['display_name'] = (names_by_path.get(app_dir + '/d1.pdb')
+                                   or names_by_path.get(app_dir + '/d0.pdb')
+                                   or row['display_name'])
         row['roots'].sort()
         row['transfer_tasks'].sort()
         row['content_ids'] = sorted(set(row['content_ids']))
