@@ -154,3 +154,43 @@ class WriteGuardTests(unittest.TestCase):
             management(['mount', '/image', '/target', '--profile', 'ps5', '--mount-timeout', '300'])
             m.assert_called_once_with('/image', '/target', None, False, read_write=False,
                                       profile='ps5', mount_timeout=300.0)
+
+
+class ConcurrencyTests(unittest.TestCase):
+    def test_shared_read_leases_exclude_writer(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / '.lock'
+            with mount.file_lock(path, shared=True):
+                with mount.file_lock(path, shared=True):
+                    with path.open('a') as contender:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with mount.file_lock(path):
+                with path.open('a') as contender:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(contender, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            with path.open('a') as contender:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_backup_output_lock_canonical_and_distinct(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state = base / 'state'
+            state.mkdir()
+            output = base / 'archive'
+            output.mkdir()
+            alias = base / 'alias'
+            alias.symlink_to(output, target_is_directory=True)
+            with patch.object(mount, 'STATE', state), \
+                 patch.object(mount, 'check_state_dir'):
+                with mount.backup_locked(output):
+                    first, = state.glob('.backup-*.lock')
+                    with first.open('a') as contender:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with mount.backup_locked(base / 'other'):
+                        self.assertEqual(len(list(state.glob('.backup-*.lock'))), 2)
+                with mount.backup_locked(alias):
+                    self.assertEqual(len(list(state.glob('.backup-*.lock'))), 2)

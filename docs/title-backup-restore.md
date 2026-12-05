@@ -108,3 +108,14 @@ bytes count actual logical I/O passes (copy + readback counts twice), whereas
 published library bytes count each title once. Use `--verbose` for every small
 file, or `--quiet` for no progress. A stalled read or fsync cannot produce a
 chunk update; the preceding phase/file message identifies the operation.
+
+## Concurrent operations
+
+List, backup, status and dry-run BGFT inspection take shared mount-manager
+leases, so listing can proceed during a backup. Mount, unmount, restore and
+applied BGFT cleanup retain exclusive global leases to prevent lifecycle
+changes and managed mutation during reads. Backup also holds an exclusive
+lock keyed by its canonical host output directory, preventing simultaneous
+publication to the same archive library. Independent backup destinations
+may proceed concurrently. Existing processes keep their acquired lock mode
+until exit; updating the Python code does not change a running backup's lock.

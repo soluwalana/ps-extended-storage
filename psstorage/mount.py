@@ -30,16 +30,37 @@ def run(*args, data=None):
     return result.stdout.decode(errors='replace').strip()
 
 
-@contextlib.contextmanager
-def locked():
+def check_state_dir():
     if os.geteuid() != 0:
         raise PermissionError('mount management requires root; use sudo with the venv Python')
     STATE.mkdir(mode=0o700, exist_ok=True)
     s = STATE.lstat()
     if not stat.S_ISDIR(s.st_mode) or s.st_uid != 0 or s.st_mode & 0o077:
         raise RuntimeError(f'unsafe state directory: {STATE}')
-    with (STATE / '.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+
+
+@contextlib.contextmanager
+def file_lock(path, *, shared=False):
+    # Keep lock files permanently: unlinking a held lock can split its identity.
+    with path.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        yield
+
+
+@contextlib.contextmanager
+def locked(*, shared=False):
+    """Shared read leases or exclusive mount lifecycle / mutation access."""
+    check_state_dir()
+    with file_lock(STATE / '.lock', shared=shared):
+        yield
+
+
+@contextlib.contextmanager
+def backup_locked(output):
+    """Serialize archive publication to one canonical output directory."""
+    check_state_dir()
+    key = hashlib.sha256(os.fsencode(os.path.realpath(output))).hexdigest()
+    with file_lock(STATE / ('.backup-' + key + '.lock')):
         yield
 
 
@@ -233,7 +254,7 @@ def unmount(target):
 
 
 def status():
-    with locked():
+    with locked(shared=True):
         records = []
         for path in sorted(STATE.glob('*.json')):
             state = json.loads(path.read_text())
