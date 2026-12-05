@@ -1,4 +1,5 @@
 import os
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -116,6 +117,37 @@ class TitleTests(unittest.TestCase):
         del rows[parent+'/'+pieces[0]['url']]
         with self.assertRaisesRegex(ValueError,'missing'):
             verify_package_json(parent+'/app.json',data,rows)
+
+    def test_library_index_collision_and_legacy_resume_migration(self):
+        from psstorage import titles
+        parent = 'ps5/user/app/'+PS5
+        self.put(parent+'/d1.pdb', PDB(1, (
+            (0xf4241, b'IP9100-PPSA01325_00-PREINMASTER00000'),
+            (0xf424d, b'Magicka'))).encode())
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg=='backup must be on separate host storage' else original_require(ok,msg)):
+            backup(self.src,self.out)
+            index = self.out/'library.json'
+            expected = {'schema_version': 2, 'titles': {'Magicka': [MAG, PS5]}}
+            self.assertEqual(json.loads(index.read_text()), expected)
+            index.write_text(json.dumps({'schema_version':1,'titles':[MAG,PS5]}))
+            original = (self.out/MAG/'manifest.json').read_bytes()
+            with patch.object(titles,'copy_file',side_effect=AssertionError('unexpected copy')), \
+                 patch.object(titles,'hash_file',side_effect=AssertionError('unexpected payload hash')):
+                result = backup(self.src,self.out,resume=True)
+            self.assertEqual(result['status'],'index-updated')
+            self.assertEqual(result['verification'],'not-repeated')
+            self.assertEqual(json.loads(index.read_text()),expected)
+            self.assertEqual((self.out/MAG/'manifest.json').read_bytes(),original)
+
+    def test_library_index_unknown_name_and_partial_excluded(self):
+        from psstorage import titles
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg=='backup must be on separate host storage' else original_require(ok,msg)):
+            backup(self.src,self.out)
+        (self.out/'CUSA99999.partial').mkdir()
+        index = titles.update_library(self.out)
+        self.assertEqual(index['titles'], {'Magicka': [MAG], PS5: [PS5]})
 
     def test_resume_complete_stage_and_archive(self):
         from psstorage import titles

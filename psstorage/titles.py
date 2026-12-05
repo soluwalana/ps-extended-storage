@@ -21,6 +21,7 @@ from .bgft import (Volume, PDB, TITLE, CONTENT, TASK_ID, TASK, TASK_REF,
 
 CHUNK = 16 * 1024 * 1024
 SCHEMA = 1
+LIBRARY_SCHEMA = 2
 ROOTS = tuple(prefix + suffix for prefix in ('', 'ps5/') for suffix in (
     'user/app', 'user/patch', 'user/addcont', 'user/addcont_nest',
     'user/appmeta', 'system_data/playgo', 'system_data/priv/appmeta',
@@ -273,6 +274,63 @@ def atomic_json(path, obj):
             os.unlink(tmp)
 
 
+def index_manifest(path):
+    """Read only the published title manifest, not package payloads."""
+    require(path.is_dir() and not path.is_symlink(), 'invalid title archive: ' + path.name)
+    require({p.name for p in path.iterdir()} == {'manifest.json', 'filesystem'},
+            'unexpected title archive inventory: ' + path.name)
+    v = Volume(path)
+    manifest = json.loads(v.path('manifest.json').read_text())
+    require(manifest['schema_version'] == SCHEMA and manifest['complete'] is True and
+            manifest['title_id'] == path.name and TITLE.fullmatch(path.name),
+            'invalid/incomplete title manifest: ' + path.name)
+    require(v.path('filesystem').is_dir(), 'missing archive filesystem: ' + path.name)
+    name = manifest.get('display_name')
+    require(name is None or isinstance(name, str), 'invalid display name: ' + path.name)
+    return manifest
+
+
+def update_library(out):
+    # The index is advisory; title manifests remain schema 1 and authoritative.
+    grouped = {}
+    for p in sorted(out.iterdir()):
+        if not TITLE.fullmatch(p.name):
+            continue
+        m = index_manifest(p)
+        name = (m.get('display_name') or '').strip() or p.name
+        grouped.setdefault(name, []).append(p.name)
+    index = {'schema_version': LIBRARY_SCHEMA,
+             'titles': {name: sorted(grouped[name])
+                        for name in sorted(grouped, key=lambda n: (n.casefold(), n))}}
+    atomic_json(out / 'library.json', index)
+    return index
+
+
+def legacy_library(out):
+    p = out / 'library.json'
+    if not p.exists():
+        return False
+    require(p.is_file() and not p.is_symlink(), 'invalid library index')
+    data = json.loads(p.read_text())
+    return (data.get('schema_version') == 1 and isinstance(data.get('titles'), list)
+            and all(isinstance(t, str) and TITLE.fullmatch(t) for t in data['titles']))
+
+
+def migrate_library(out, plans):
+    # This is an index migration, not a new archive verification. Check the
+    # current inventory against the published manifest without hashing payloads.
+    for row, es in plans:
+        title = row['title_id']
+        m = index_manifest(out / title)
+        require([stable_entry(e) for e in es] ==
+                [stable_entry(e) for e in m['entries']],
+                'resume inventory differs from source: ' + title)
+    update_library(out)
+    return {'status': 'index-updated', 'verification': 'not-repeated',
+            'titles': [{'title_id': row['title_id'], 'status': 'index-only'}
+                       for row, _ in plans]}
+
+
 def select(rows, titles):
     by_id = {r['title_id']: r for r in rows}
     ids = sorted(set(titles)) if titles else sorted(by_id)
@@ -358,6 +416,13 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
     require(out.stat().st_dev != v.dev, 'backup must be on separate host storage')
     st = os.statvfs(out)
     require(total <= st.f_bavail * st.f_frsize, 'insufficient archive capacity')
+    # One-time migration for a fully published v1 library. Never use this
+    # shortcut for partial stages, new copies, or ordinary v2 resume.
+    if resume and legacy_library(out) and len(reused) == len(plans) and all(
+            reused[row['title_id']] == out / row['title_id'] for row, _ in plans):
+        if progress:
+            progress.log('resume: upgrading library index only; no payload rehash')
+        return {**migrate_library(out, plans), 'warnings': inventory['warnings']}
     # Verify existing archives before publishing stages or copying anything.
     for row, es in plans:
         title = row['title_id']
@@ -392,9 +457,7 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
                 sync_dir(out)
             reports.append({'title_id': title, 'files': sum(e['type'] == 'file' for e in es),
                             'bytes': sum(e.get('size', 0) for e in es), 'status': 'reused-verified'})
-            atomic_json(out / 'library.json', {'schema_version': SCHEMA,
-                        'titles': sorted(p.name for p in out.iterdir()
-                                         if TITLE.fullmatch(p.name) and p.is_dir())})
+            update_library(out)
             completed_bytes += title_bytes
             if progress:
                 progress.log(f'{title} reused and verified; library {index}/{len(plans)} titles, '
@@ -444,9 +507,7 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
         reports.append({'title_id': title, 'files': sum(e['type'] == 'file' for e in es),
                         'bytes': sum(e.get('size', 0) for e in es), 'status': 'verified'})
         # Index is advisory; independently published manifests are authoritative.
-        atomic_json(out / 'library.json', {'schema_version': SCHEMA,
-                    'titles': sorted(p.name for p in out.iterdir()
-                                     if TITLE.fullmatch(p.name) and p.is_dir())})
+        update_library(out)
         completed_bytes += title_bytes
         if progress:
             progress.log(f'{title} verified and published; library {index}/{len(plans)} titles, '

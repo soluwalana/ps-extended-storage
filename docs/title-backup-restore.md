@@ -128,3 +128,19 @@ external raw writes, manual unmounts or older psstorage processes.
 Before switching to this lock protocol, finish or stop all running
 psstorage commands using older code; existing idle managed mounts do
 not need remounting. Do not mix old and new command versions.
+
+### Library index schema 2
+
+`library.json` now maps display names to sorted lists of title IDs,
+sorted case-insensitively by name. Duplicate names retain all IDs;
+missing/blank display names use the ID as fallback. Individual title
+manifests retain schema 1. Published manifests are the authoritative
+source for the advisory index; partial directories are excluded.
+
+On `backup --resume`, if a schema-1 list index exists and every selected
+title is already published, compare the current source inventory with
+the existing manifests and atomically migrate only the index. This
+one-time migration returns `index-updated` and `not-repeated`; it does
+not copy or hash package payloads or claim fresh verification. Normal
+resume on schema-2 libraries, new copies, or complete partial stages
+still verifies hashes. Use `verify` for a fresh archival integrity check.
