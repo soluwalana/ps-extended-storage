@@ -270,7 +270,24 @@ def safe_host_dir(path, create=False):
     return p.resolve(strict=True)
 
 
-def backup(root, output, titles=(), *, dry_run=False):
+def stable_entry(e):
+    return {k: val for k, val in e.items() if k not in ('sha256', 'atime_ns')}
+
+
+def check_resume(v, path, title, es):
+    """Reuse only a complete, verified archive matching the current source."""
+    manifest = verify_archive(path, expected_title=title)
+    require([stable_entry(e) for e in es] ==
+            [stable_entry(e) for e in manifest['entries']],
+            'resume inventory differs from source: ' + title)
+    for e in manifest['entries']:
+        if e['type'] == 'file':
+            require(hash_file(v.path(e['path'])) == e['sha256'],
+                    'resume source hash differs: ' + e['path'])
+    return manifest
+
+
+def backup(root, output, titles=(), *, dry_run=False, resume=False):
     v = Volume(root)
     out = Path(output).resolve()
     separate(v.root, out)
@@ -279,21 +296,62 @@ def backup(root, output, titles=(), *, dry_run=False):
     plans = [(row, entries(v, [(r, 'title') for r in row['roots']] +
                            [(r, 'transfer-evidence') for r in row['transfer_tasks']]))
              for row in chosen]
-    for row, _ in plans:
-        for name in (row['title_id'], row['title_id'] + '.partial'):
-            require(not os.path.lexists(out / name), 'archive conflict: ' + name)
-    total = sum(e.get('size', 0) for _, es in plans for e in es)
+    reused = {}
+    for row, es in plans:
+        title = row['title_id']
+        # Check every selected package inventory before copying payloads.
+        by_path = {e['path']: e for e in es}
+        for rel, e in by_path.items():
+            if e['type'] == 'file' and rel.endswith(('/app.json', '/patch.json')):
+                verify_package_json(rel, json.loads(read_small(v, rel)), by_path)
+        existing = [out / name for name in (title, title + '.partial')
+                    if os.path.lexists(out / name)]
+        if existing:
+            require(resume and len(existing) == 1, 'archive conflict: ' + title)
+            path = existing[0]
+            require((path / 'manifest.json').is_file(),
+                    'resume requires a completed staging manifest: ' + title)
+            reused[title] = path
+    total = sum(e.get('size', 0) for row, es in plans if row['title_id'] not in reused
+                for e in es)
     if dry_run:
         return {'status': 'dry-run', 'titles': chosen, 'bytes': total,
-                'warnings': inventory['warnings']}
+                'warnings': inventory['warnings'], 'resume_candidates': sorted(reused)}
     out = safe_host_dir(out, create=True)
     require(out.stat().st_dev != v.dev, 'backup must be on separate host storage')
     st = os.statvfs(out)
     require(total <= st.f_bavail * st.f_frsize, 'insufficient archive capacity')
+    # Verify existing archives before publishing stages or copying anything.
+    for row, es in plans:
+        title = row['title_id']
+        if title in reused:
+            check_resume(v, reused[title], title, es)
     reports = []
     for row, es in plans:
         title = row['title_id']
         stage = out / (title + '.partial')
+        if title in reused:
+            if reused[title] == stage:
+                # The previous backup wrote its manifest but failed semantic
+                # validation. Recheck durability before publishing it.
+                for e in reversed(es):
+                    p = stage / 'filesystem' / e['path']
+                    if e['type'] == 'directory':
+                        sync_dir(p)
+                    else:
+                        with p.open('rb') as f:
+                            os.fsync(f.fileno())
+                sync_dir(stage / 'filesystem')
+                sync_dir(stage)
+                require(not os.path.lexists(out / title), 'archive appeared during resume')
+                stage.rename(out / title)
+                sync_dir(out)
+            reports.append({'title_id': title, 'files': sum(e['type'] == 'file' for e in es),
+                            'bytes': sum(e.get('size', 0) for e in es), 'status': 'reused-verified'})
+            atomic_json(out / 'library.json', {'schema_version': SCHEMA,
+                        'titles': sorted(p.name for p in out.iterdir()
+                                         if TITLE.fullmatch(p.name) and p.is_dir())})
+            continue
         stage.mkdir(mode=0o700)
         fs = stage / 'filesystem'
         fs.mkdir(mode=0o700)
@@ -312,9 +370,7 @@ def backup(root, output, titles=(), *, dry_run=False):
         # Directory enumeration detects added/removed files during copying.
         after = entries(v, [(r, 'title') for r in row['roots']] +
                         [(r, 'transfer-evidence') for r in row['transfer_tasks']])
-        def stable(e):
-            return {k: val for k, val in e.items() if k not in ('sha256', 'atime_ns')}
-        require([stable(e) for e in es] == [stable(e) for e in after],
+        require([stable_entry(e) for e in es] == [stable_entry(e) for e in after],
                 'source inventory changed during backup')
         manifest = {**row, 'schema_version': SCHEMA, 'complete': True, 'entries': es}
         atomic_json(stage / 'manifest.json', manifest)
@@ -388,16 +444,26 @@ def verify_package_json(rel, data, by_path):
             data.get('numberOfSplitFiles') == len(pieces) and
             type(data.get('originalFileSize')) is int,
             'invalid package piece inventory: ' + rel)
-    cursor = 0
-    for piece in sorted(pieces, key=lambda p: p['fileOffset']):
-        require(type(piece['fileOffset']) is int and piece['fileOffset'] == cursor and
-                type(piece['fileSize']) is int and piece['fileSize'] > 0,
-                'gap/overlap in package JSON: ' + rel)
-        cursor += piece['fileSize']
-    require(cursor == data['originalFileSize'], 'package piece size mismatch: ' + rel)
     parent = rel.rsplit('/', 1)[0]
     basename = rel.rsplit('/',1)[1].removesuffix('.json')
-    if parent.startswith('ps5/'):
+    ps5 = parent.startswith('ps5/')
+    logical_size = data['originalFileSize']
+    require(logical_size > 0, 'invalid logical package size: ' + rel)
+    for piece in pieces:
+        require(isinstance(piece, dict) and type(piece.get('fileOffset')) is int and
+                piece['fileOffset'] >= 0 and type(piece.get('fileSize')) is int and
+                piece['fileSize'] > 0, 'invalid package range: ' + rel)
+    cursor = 0
+    for piece in sorted(pieces, key=lambda p: p['fileOffset']):
+        offset = piece['fileOffset']
+        require(offset >= cursor, 'overlap in package JSON: ' + rel)
+        require(ps5 or offset == cursor, 'gap in consolidated PS4 package: ' + rel)
+        cursor = offset + piece['fileSize']
+        require(cursor <= logical_size, 'package range exceeds logical size: ' + rel)
+    # Native PS5 split packages can omit logical ranges (PPSA03208).
+    # Preserve the pieces and JSON as-is; do not materialize the holes.
+    require(ps5 or cursor == logical_size, 'package piece size mismatch: ' + rel)
+    if ps5:
         # SF1 PS5 app.json uses local split names, not source URLs.
         names = set()
         for piece in pieces:
@@ -690,4 +756,4 @@ def command(args):
             return discover(root)
         require(not args.all or not args.titles,'--all conflicts with explicit title IDs')
         require(args.all or args.titles,'specify --all or title IDs')
-        return backup(root,args.output,args.titles,dry_run=args.dry_run)
+        return backup(root,args.output,args.titles,dry_run=args.dry_run,resume=args.resume)

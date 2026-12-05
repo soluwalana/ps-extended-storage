@@ -76,3 +76,19 @@ or superblocks. Native acceptance is not established by file-level
 verification. Resume, automated physical restore, and exhaustive DLC
 association are deferred. Do not claim successful native compatibility
 until the driver and console validation are completed.
+
+## Sparse split ranges and recovery
+
+PS5 package JSON may describe disjoint logical ranges within the original
+package, as observed in PPSA03208 (14 pieces, 10,268,901,376 bytes of gaps).
+Validate nonoverlap, bounds, unique local filenames and actual piece sizes;
+never synthesize omitted bytes. PS4 consolidated package checks remain strict.
+Package inventory checks run in preflight for every selected title.
+
+`backup --resume` verifies existing published archives and complete staging
+manifests against the source inventory and every source/archive SHA-256,
+then publishes verified complete stages and copies missing titles. This avoids
+recopying a completed stage rejected by an earlier validator. Incomplete
+stages without a manifest still require manual recovery or relocation;
+no file-level partial-copy resume is implemented. Dry-run reports reuse
+candidates without hashing their full payloads.

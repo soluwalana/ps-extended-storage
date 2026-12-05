@@ -92,6 +92,57 @@ class TitleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_package_json(ps5+'/app.json',data,rows)
 
+    def test_sparse_ps5_package_ranges(self):
+        parent='ps5/user/app/'+PS5
+        ranges=[(69330403328,123338752),(0,65536),(65536,40052850688),
+                (69275615232,54788096),(40052916224,1179582464),
+                (41232498688,1174208512),(51510378496,65536),
+                (52675411968,65536),(52675674112,65536),(52675805184,65536),
+                (52675870720,65536),(52675936256,65536),
+                (52676001792,15003353088),(67679354880,1596260352)]
+        pieces=[{'fileOffset':o,'fileSize':n,'url':f'app_{i:02}.pkg'}
+                for i,(o,n) in enumerate(ranges)]
+        data={'numberOfSplitFiles':14,'originalFileSize':69453742080,'pieces':pieces}
+        rows={parent+'/'+p['url']:{'type':'file','size':p['fileSize']} for p in pieces}
+        verify_package_json(parent+'/app.json',data,rows)
+        pieces[2]['fileOffset']=0
+        with self.assertRaisesRegex(ValueError,'overlap'):
+            verify_package_json(parent+'/app.json',data,rows)
+        pieces[2]['fileOffset']=65536
+        pieces[0]['fileOffset']+=1
+        with self.assertRaisesRegex(ValueError,'exceeds'):
+            verify_package_json(parent+'/app.json',data,rows)
+        pieces[0]['fileOffset']-=1
+        del rows[parent+'/'+pieces[0]['url']]
+        with self.assertRaisesRegex(ValueError,'missing'):
+            verify_package_json(parent+'/app.json',data,rows)
+
+    def test_resume_complete_stage_and_archive(self):
+        from psstorage import titles
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg=='backup must be on separate host storage' else original_require(ok,msg)):
+            backup(self.src,self.out)
+            (self.out/PS5).rename(self.out/(PS5+'.partial'))
+            with patch.object(titles,'copy_file',side_effect=AssertionError('unexpected copy')):
+                result=backup(self.src,self.out,resume=True)
+            self.assertEqual([r['status'] for r in result['titles']],
+                             ['reused-verified','reused-verified'])
+            self.assertFalse((self.out/(PS5+'.partial')).exists())
+            self.assertEqual(verify(self.out)['status'],'verified')
+            (self.out/PS5/'filesystem/ps5/user/app'/PS5/'app.pkg').write_bytes(b'bad')
+            with self.assertRaises(ValueError):
+                backup(self.src,self.out,resume=True)
+
+    def test_preflight_rejects_missing_piece_before_copy(self):
+        import json
+        parent='ps5/user/app/'+PS5
+        self.put(parent+'/app.json',json.dumps({
+            'numberOfSplitFiles':1,'originalFileSize':3,
+            'pieces':[{'fileOffset':0,'fileSize':3,'url':'missing.pkg'}]}).encode())
+        with self.assertRaisesRegex(ValueError,'missing'):
+            backup(self.src,self.out,dry_run=True)
+        self.assertFalse(self.out.exists())
+
     def test_dry_run(self):
         self.assertEqual(backup(self.src,self.out,[MAG],dry_run=True)['status'],'dry-run')
         self.assertFalse(self.out.exists())

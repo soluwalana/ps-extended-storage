@@ -45,6 +45,7 @@ def management(argv):
             a.add_argument('--dry-run', action='store_true')
         if op == 'backup':
             a.add_argument('--all', action='store_true')
+            a.add_argument('--resume', action='store_true', help='verify and reuse completed archives and complete staging manifests')
         a.add_argument('--json', action='store_true', help='machine-readable output (default)')
     args = p.parse_args(argv)
     try:
