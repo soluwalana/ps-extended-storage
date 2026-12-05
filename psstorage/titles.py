@@ -816,7 +816,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
 def managed(source, writable=False):
     from . import mount as manager
     root=str(Path(source).resolve(strict=True))
-    with manager.locked(shared=not writable):
+    with manager.mount_locked(root, shared=not writable):
         state=json.loads(manager.record_path(root).read_text())
         def check():
             now=manager.mounted(root)
@@ -852,7 +852,7 @@ def command(args):
         require(not args.all or not args.titles,'--all conflicts with explicit title IDs')
         require(args.all or args.titles,'specify --all or title IDs')
         from . import mount as manager
-        # Global shared mount lease first, output-specific writer lock second.
+        # Per-mount shared lease first, output-specific writer lock second.
         # A list command never acquires the output lock.
         if progress:
             progress.log('backup: acquiring archive output lock')

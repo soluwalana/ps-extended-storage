@@ -80,6 +80,7 @@ class LifecycleTests(unittest.TestCase):
                     for name, kw in {
                         'STATE': {'new':state_dir},
                         'locked': {'side_effect':lambda:nullcontext()},
+                        'mount_locked': {'side_effect':lambda *a, **kw:nullcontext()},
                         'RawReader': {'return_value':reader},
                         'read_master': {'return_value':b'master'},
                         'derive': {'return_value':b'key'},
@@ -128,6 +129,7 @@ class WriteGuardTests(unittest.TestCase):
                     source.chmod(0o444 if kind == 'protected' else 0o644)
                 with patch.object(mount, 'STATE', state), \
                      patch.object(mount, 'locked', side_effect=lambda: nullcontext()), \
+                     patch.object(mount, 'mount_locked', side_effect=lambda *a, **kw: nullcontext()), \
                      patch.object(mount, 'mounted', return_value=None), \
                      patch.object(mount.shutil, 'which', side_effect=lambda x: x), \
                      patch.object(mount, 'RawReader') as reader, \
@@ -194,3 +196,29 @@ class ConcurrencyTests(unittest.TestCase):
                         self.assertEqual(len(list(state.glob('.backup-*.lock'))), 2)
                 with mount.backup_locked(alias):
                     self.assertEqual(len(list(state.glob('.backup-*.lock'))), 2)
+
+
+    def test_mount_leases_independent_and_canonical(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state = base / 'state'
+            state.mkdir()
+            first = base / 'first'
+            first.mkdir()
+            alias = base / 'alias'
+            alias.symlink_to(first, target_is_directory=True)
+            second = base / 'second'
+            second.mkdir()
+            with patch.object(mount, 'STATE', state), patch.object(mount, 'check_state_dir'):
+                with mount.mount_locked(first, shared=True):
+                    with mount.mount_locked(alias, shared=True):
+                        with mount.record_path(str(first)).with_suffix('.lease').open('a') as f:
+                            with self.assertRaises(BlockingIOError):
+                                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with mount.mount_locked(second), mount.locked():
+                        self.assertEqual(len(list(state.glob('*.lease'))), 2)
+                with mount.mount_locked(first):
+                    with mount.record_path(str(first)).with_suffix('.lease').open('a') as f:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)

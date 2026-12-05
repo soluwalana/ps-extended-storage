@@ -111,11 +111,20 @@ chunk update; the preceding phase/file message identifies the operation.
 
 ## Concurrent operations
 
-List, backup, status and dry-run BGFT inspection take shared mount-manager
-leases, so listing can proceed during a backup. Mount, unmount, restore and
-applied BGFT cleanup retain exclusive global leases to prevent lifecycle
-changes and managed mutation during reads. Backup also holds an exclusive
-lock keyed by its canonical host output directory, preventing simultaneous
-publication to the same archive library. Independent backup destinations
-may proceed concurrently. Existing processes keep their acquired lock mode
-until exit; updating the Python code does not change a running backup's lock.
+List, backup and dry-run BGFT inspection acquire shared leases on their
+canonical mountpoints. Restore, applied BGFT cleanup, mount and unmount
+take exclusive leases on the affected mountpoint. Unrelated mounts may
+operate independently. The global registry lock is used briefly to check
+source conflicts and reserve a record, allocate loop devices, or snapshot
+status. Reservations are published before device inspection and startup;
+an in-progress record blocks conflicting writable aliases. Status may
+observe an in-progress mount or teardown. Backup additionally serializes
+writers to the same canonical output directory.
+
+Lock ordering: mountpoint lease before registry or archive-output lock.
+Never unlink lock files. Mountpoint leases survive unmount/remount.
+These are cooperative locks for managed commands, not protection against
+external raw writes, manual unmounts or older psstorage processes.
+Before switching to this lock protocol, finish or stop all running
+psstorage commands using older code; existing idle managed mounts do
+not need remounting. Do not mix old and new command versions.

@@ -350,7 +350,7 @@ def managed_cleanup(source, titles, *, apply=False, destination_verified=False,
                     evidence_dir=None):
     from . import mount as manager
     root = str(Path(source).resolve(strict=True))
-    with manager.locked(shared=not apply):
+    with manager.mount_locked(root, shared=not apply):
         state = json.loads(manager.record_path(root).read_text())
         current = manager.mounted(root)
         require(current and current['id'] == state['mount_id'] and

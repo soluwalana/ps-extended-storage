@@ -49,7 +49,7 @@ def file_lock(path, *, shared=False):
 
 @contextlib.contextmanager
 def locked(*, shared=False):
-    """Shared read leases or exclusive mount lifecycle / mutation access."""
+    """Short registry/resource-allocation lock, not an operation lease."""
     check_state_dir()
     with file_lock(STATE / '.lock', shared=shared):
         yield
@@ -66,6 +66,19 @@ def backup_locked(output):
 
 def record_path(target):
     return STATE / (hashlib.sha256(os.fsencode(target)).hexdigest() + '.json')
+
+
+@contextlib.contextmanager
+def mount_locked(target, *, shared=False):
+    """Protect one canonical mountpoint for the entire operation.
+
+    Acquire before the registry lock; never wait for a mount lease while
+    holding the registry lock. Retain lock files across unmount/remount.
+    """
+    check_state_dir()
+    path = record_path(os.path.realpath(target)).with_suffix('.lease')
+    with file_lock(path, shared=shared):
+        yield
 
 
 def save(path, state):
@@ -138,7 +151,7 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
         raise ValueError('mount timeout must be between 0 and 3600 seconds')
     source = os.path.realpath(source)
     target = os.path.realpath(target)
-    with locked():
+    with mount_locked(target):
         path = record_path(target)
         if path.exists() or mounted(target):
             raise RuntimeError('mountpoint already managed or mounted; inspect status first')
@@ -152,35 +165,43 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
                 raise RuntimeError(f'missing dependency: {command}')
         source_stat = os.stat(source)
         is_image = stat.S_ISREG(source_stat.st_mode)
-        if read_write:
-            if not is_image:
-                raise ValueError('experimental --rw requires a regular disk image')
-            if not source_stat.st_mode & 0o222:
-                raise ValueError('image has no write permission bits; use a disposable writable clone')
-            if run('losetup', '-j', source):
-                raise RuntimeError('image already has a loop device; release it before --rw')
-        # Prevent a second managed mount while a writer exists (including hardlink aliases).
-        for existing in STATE.glob('*.json'):
-            other = json.loads(existing.read_text())
-            if read_write or other.get('read_write', False):
+        # Reserve the source before slow probe or FUSE startup.
+        with locked():
+            if read_write:
+                if not is_image:
+                    raise ValueError('experimental --rw requires a regular disk image')
+                if not source_stat.st_mode & 0o222:
+                    raise ValueError('image has no write permission bits; use a disposable writable clone')
+                if run('losetup', '-j', source):
+                    raise RuntimeError('image already has a loop device; release it before --rw')
+            # Prevent a second managed mount while a writer exists (including hardlink aliases).
+            for existing in STATE.glob('*.json'):
                 try:
-                    same = os.path.samefile(source, other['source'])
+                    other = json.loads(existing.read_text())
                 except FileNotFoundError:
-                    same = False
-                if same:
-                    raise RuntimeError('source already managed; unmount it before sharing a writable image')
-        with RawReader(source) as reader:
-            key = derive(reader, read_master())
-            inspect(reader, key)
-        state = {'source': source, 'target': target, 'name': 'psstorage-' + uuid.uuid4().hex,
-                 'loop': None, 'mapped': False, 'mount_id': None, 'read_write': read_write, 'profile': profile}
-        save(path, state)
+                    # Another mount may have completed teardown.
+                    continue
+                if read_write or other.get('read_write', False):
+                    try:
+                        same = os.path.samefile(source, other['source'])
+                    except FileNotFoundError:
+                        same = False
+                    if same:
+                        raise RuntimeError('source already managed; unmount it before sharing a writable image')
+            state = {'source': source, 'target': target, 'name': 'psstorage-' + uuid.uuid4().hex,
+                     'loop': None, 'mapped': False, 'mount_id': None, 'read_write': read_write, 'profile': profile}
+            save(path, state)
         try:
+            with RawReader(source) as reader:
+                key = derive(reader, read_master())
+                inspect(reader, key)
             device = source
             if is_image:
                 loop_opts = [] if read_write else ['--read-only']
-                state['loop'] = run('losetup', '--find', '--show', *loop_opts, '--', source)
-                save(path, state)
+                # losetup --find is not atomic across processes.
+                with locked():
+                    state['loop'] = run('losetup', '--find', '--show', *loop_opts, '--', source)
+                    save(path, state)
                 device = state['loop']
             crypt_opts = [] if read_write else ['--readonly']
             run('cryptsetup', 'open', '--type', 'plain', '--cipher', 'aes-xts-plain64',
@@ -246,7 +267,7 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
 
 def unmount(target):
     target = os.path.realpath(target)
-    with locked():
+    with mount_locked(target):
         path = record_path(target)
         if not path.exists():
             raise ValueError(f'no managed mount at {target}')
@@ -257,7 +278,10 @@ def status():
     with locked(shared=True):
         records = []
         for path in sorted(STATE.glob('*.json')):
-            state = json.loads(path.read_text())
+            try:
+                state = json.loads(path.read_text())
+            except FileNotFoundError:
+                continue
             current = mounted(state['target'])
             state['mounted'] = bool(current and current['id'] == state['mount_id'])
             state['mapper_present'] = os.path.exists('/dev/mapper/' + state['name'])
