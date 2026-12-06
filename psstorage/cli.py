@@ -51,6 +51,8 @@ def management(argv):
             a.add_argument('--output', required=True)
             a.add_argument('--dry-run', action='store_true')
             a.add_argument('--checkpoint-mib', type=int, default=256, help='durable transfer checkpoint interval in MiB (default: 256)')
+            a.add_argument('--preserve-inode-identity', action='store_true',
+                           help='experimental: capture or restore exact native inode numbers and generations')
         if op == 'restore':
             a.add_argument('--resume', action='store_true', help='continue a journaled restore on the same backing storage')
             a.add_argument('--readback', action='store_true', help='also hash destination files once after flushing')
