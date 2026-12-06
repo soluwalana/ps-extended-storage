@@ -62,24 +62,22 @@ class TitleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'lacks native identity'):
                 identity_preflight(Volume(self.dst), {'test': {'path': 'test'}}, {})
 
-    def test_reserved_replay_preserves_neighboring_bytes(self):
-        from psstorage.extended import (reserved_sector, reserved_replacement,
-                                        replay_reserved_sector, RESERVED_LABEL)
-        image = self.src.parent / 'reserved.img'
-        baseline = bytearray(b'\xa5' * 65536)
-        baseline[0x5000:0x5000+len(RESERVED_LABEL)] = RESERVED_LABEL
-        image.write_bytes(baseline)
-        original = reserved_sector(image)
-        source = original[:32] + bytes(range(32)) + original[64:]
-        replacement = reserved_replacement(source, original)
-        replay_reserved_sector(image, original, replacement)
-        expected = baseline[:]
-        expected[0x6020:0x6040] = bytes(range(32))
-        self.assertEqual(image.read_bytes(), expected)
-        with self.assertRaisesRegex(ValueError, 'changed since preflight'):
-            replay_reserved_sector(image, original, replacement)
-        with self.assertRaisesRegex(ValueError, 'differs outside'):
-            reserved_replacement(bytes([0]) + source[1:], original)
+    def test_reserved_metadata_capture(self):
+        import hashlib
+        from psstorage.titles import (reserved_metadata, validate_reserved,
+                                     RESERVED_FIELD, RESERVED_CONTEXT, NATIVE_IDENTITY)
+        field = bytes(range(32))
+        context = b'\x00' * 512
+        identity = b'\x01' * 32
+        with patch('psstorage.titles.os.getxattr', side_effect=lambda p, name, **kw:
+                   {RESERVED_FIELD: field, RESERVED_CONTEXT: context, NATIVE_IDENTITY: identity}[name]):
+            record = reserved_metadata(self.src)
+            self.assertEqual(record, {'field': field.hex(),
+                                      'context_sha256': hashlib.sha256(context).hexdigest(),
+                                      'identity_prefix': identity[:24].hex()})
+            self.assertEqual(validate_reserved(record), record)
+            with self.assertRaises(ValueError):
+                validate_reserved({**record, 'field': '00'})
 
     def test_ps4_support_entries_are_directory_only(self):
         from psstorage.bgft import Volume
