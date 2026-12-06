@@ -1,7 +1,10 @@
 import unittest
 import struct
 from psstorage.volume_resize import (target_geometry, placement_for_target,
-                                    frag_counts, sony_record, change_group, crc32c)
+                                    frag_counts, sony_record, change_group, crc32c,
+                                    validate_truncation, validate_write_plan, verify_resize_writes)
+from types import SimpleNamespace
+from psstorage.extended import CAPACITY_OFFSET
 from psstorage.volume_capture import F,B
 
 class ResizeTests(unittest.TestCase):
@@ -29,6 +32,50 @@ class ResizeTests(unittest.TestCase):
                              ([[2696,2]],'cannot fit')):
             with self.assertRaisesRegex(ValueError,pattern):
                 placement_for_target({'packages':{'x':{'runs':runs,'tables':[]}}},g,2700,True)
+
+    def test_exact_placement_is_unchanged(self):
+        g=dict(fpg=1000,ncg=3,frag=8)
+        plan={'packages':{'x':{'runs':[[1056,2]],'tables':[[1,12,1080]]}}}
+        self.assertEqual(placement_for_target(plan,g,2700),(plan,0))
+        self.assertEqual(placement_for_target(plan,g,2700,True),(plan,0))
+
+    def test_truncation_rejects_live_dropped_inode_or_extent(self):
+        # 32 fragments per CG, reserved fragments [8,16).
+        empty=(32,bytes([255,0,255,255]),bytes(1),None)
+        layout=SimpleNamespace(ncg=3,fpg=32,g=dict(sblkno=8,dblkno=16),
+                               maps=[empty,empty,empty])
+        validate_truncation(layout,2,56)
+        layout.maps[2]=(32,empty[1],bytes([1]),None)
+        with self.assertRaisesRegex(ValueError,'retained inode'):
+            validate_truncation(layout,2,56)
+        layout.maps[2]=(32,bytes([255,0,254,255]),bytes(1),None)
+        with self.assertRaisesRegex(ValueError,'retained allocation'):
+            validate_truncation(layout,2,56)
+        layout.maps[2]=empty
+        layout.maps[1]=(32,bytes([255,0,255,254]),bytes(1),None)
+        with self.assertRaisesRegex(ValueError,'final CG boundary'):
+            validate_truncation(layout,2,56)
+
+    def test_metadata_write_bounds_and_overlap(self):
+        data=bytes(512)
+        validate_write_plan([(0x10000,data),(0x10200,data)],0x10400)
+        for writes in ([(0x10001,data)],[(0x10000,b'x')],
+                       [(0x10400,data)],[(0x10000,data),(0x10000,data)],
+                       [(CAPACITY_OFFSET,data)]):
+            with self.assertRaises(ValueError):
+                validate_write_plan(writes,0x10400)
+
+    def test_metadata_readback_rejects_corruption(self):
+        data=b'a'*512
+        capacity=b'b'*512
+        raw=SimpleNamespace(size=0x10400,read_at=lambda off,n:capacity)
+        mapped=SimpleNamespace(read_at=lambda off,n:data)
+        verify_resize_writes(raw,mapped,0x10400,[(0x10000,data)],capacity)
+        mapped.read_at=lambda off,n:bytes(n)
+        with self.assertRaisesRegex(ValueError,'metadata readback mismatch'):
+            verify_resize_writes(raw,mapped,0x10400,[(0x10000,data)],capacity)
+        with self.assertRaisesRegex(ValueError,'capacity sector readback mismatch'):
+            verify_resize_writes(raw,mapped,0x10400,[],bytes(512))
 
     def test_fragment_and_sony_counts(self):
         bitmap=bytes([255,0,0b01101100,7])
