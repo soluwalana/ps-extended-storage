@@ -34,9 +34,21 @@ sudo .venv/bin/psstorage umount /mnt/ps5
 
 The tool manages only mounts it creates. It keeps root-only, key-free state and FUSE logs under `/run/psstorage`. Failed operations attempt reverse-order cleanup; if cleanup fails, `status` and `umount` can be retried after resolving the error (e.g. close open files). Do not manually alter managed loop devices or mappings while in use. A hard kill or crash during resource allocation may require manual recovery using `findmnt`, `cryptsetup status` and `losetup -l`. State is local to the current boot/mount namespace. Never blindly close or detach a device from another application.
 
+## Standalone decrypted mappings
+
+For offline metadata inspection or controlled raw experiments, open the decrypted block device without starting FUSE:
+
+```sh
+psstorage open /path/to/image-or-device
+psstorage status
+psstorage close /path/to/image-or-device
+```
+
+The JSON output contains the decrypted device path in `mapper`. The default is read-only; explicitly pass `--rw` for writes to disposable offline storage. `unlock` and `lock` are aliases for `open` and `close`. Close by the original source path, not the mapper path. The manager reserves the backing source against other managed mounts, flushes writable standalone mappings before closing, and detaches image loop devices. No FUSE driver is required. Standalone close does not synchronize Sony plaintext capacity accounting; raw experiments are responsible for preserving it if they change allocation metadata.
+
 ## Experimental read/write mounting
 
-Use only a disposable writable clone; upstream fuse-ufs write support is experimental and can corrupt filesystem structures. Never test on the original drive or sole backup. The `--rw` (alias `--read-write`) flag enables writes through the loop, dm-crypt and FUSE layers. It is restricted to regular image files, rejects images with no write permission bits, and refuses an image with an existing loop attachment. Do not attach or modify an image concurrently with a writable mount.
+Use only a disposable writable clone; upstream fuse-ufs write support is experimental and can corrupt filesystem structures. Never test on the original drive or sole backup. The `--rw` (alias `--read-write`) flag enables writes through the loop, dm-crypt and FUSE layers. It accepts writable image files and offline Linux block devices (physical writes require `--profile ps5`). It rejects images with no write permission bits or existing loop attachments, and block devices that are read-only, mounted or have dependent devices. Physical restore journals live in root-only `/var/lib/psstorage`; image journals remain beside the image. Keep a verified backup before writing a real drive. Do not attach or modify an image concurrently with a writable mount.
 
 ```sh
 cp --reflink=always --no-clobber /mnt/devdrive/ps5-dev.img /mnt/devdrive/ps5-restore.img
@@ -69,7 +81,7 @@ Python validates the header and primary superblock before allocating system reso
 
 ## Research results and limitations
 
-A PS5-formatted 4 TB USB extended storage image was successfully mounted manually through this stack. Its little-endian UFS2 superblock specifies 64 KiB blocks, 8 KiB fragments, 425,984 fragments/group and 26,624 inodes/group, matching the observed 3.25 GiB group stride. Nested directory traversal, readable JSON/XML, recognizable package headers and random access in an 81 GB file were demonstrated. Full-file integrity against a console-side reference, other firmware/device variants, and file-level restoration remain unverified. The new automation requires real-system integration testing; unit tests use synthetic fixtures and mocked Linux commands. Experimental image-only write mounting is provided; complete restoration and console acceptance remain unverified.
+A PS5-formatted 4 TB USB extended storage image was successfully mounted manually through this stack. Its little-endian UFS2 superblock specifies 64 KiB blocks, 8 KiB fragments, 425,984 fragments/group and 26,624 inodes/group, matching the observed 3.25 GiB group stride. Nested directory traversal, readable JSON/XML, recognizable package headers and random access in an 81 GB file were demonstrated. Full-file integrity against a console-side reference, other firmware/device variants, and file-level restoration remain unverified. The new automation requires real-system integration testing; unit tests use synthetic fixtures and mocked Linux commands. Experimental image and physical-device write mounting is provided; physical-device writes require explicit opt-in and remain experimental.
 
 ## References
 

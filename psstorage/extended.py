@@ -1,4 +1,4 @@
-"""Read-only extended storage header and UFS2 geometry inspection."""
+"""Extended storage header inspection and guarded plaintext capacity synchronization."""
 import hmac
 import os
 import struct
@@ -75,3 +75,83 @@ def inspect(reader, key):
     if reader.size % SECTOR:
         raise ValueError('source size is not a multiple of 512 bytes')
     return geometry(read_aligned(reader, key, SB_OFFSET, 8192), reader.size)
+
+
+
+# This sector is plaintext on the backing device, NOT in the AES-XTS
+# mapping. Only the three verified little-endian byte counts are updated.
+CAPACITY_OFFSET = 0x6000
+CAPACITY_LABEL = b'PS4 External Storage Metadata R\0'
+
+
+def capacity_counts(sb, size):
+    fs = geometry(sb, size)
+    if sb[209] != 1:
+        raise ValueError('capacity synchronization requires a clean UFS superblock')
+    minfree = struct.unpack_from('<i', sb, 60)[0]
+    nbfree = struct.unpack_from('<q', sb, 0x3f8)[0]
+    nffree = struct.unpack_from('<q', sb, 0x408)[0]
+    dsize = struct.unpack_from('<q', sb, 0x440)[0]
+    fsize, frag = fs['fsize'], fs['frag']
+    free = nbfree * frag + nffree
+    if not (0 <= minfree <= 99 and nbfree >= 0 and nffree >= 0 and
+            0 < dsize <= size // fsize and 0 <= free <= dsize):
+        raise ValueError('implausible clean UFS capacity accounting')
+    available = max(0, free - dsize * minfree // 100)
+    return available * fsize, dsize * fsize, free * fsize
+
+
+def capacity_replacement(raw, counts):
+    if len(raw) != SECTOR or not raw.startswith(CAPACITY_LABEL):
+        raise ValueError('unrecognized plaintext Sony capacity sector')
+    # The 0/3 words are not decoded yet. Restrict writes to the observed layout.
+    if struct.unpack_from('<II', raw, 0x20) != (0, 3):
+        raise ValueError('unsupported Sony capacity sector layout')
+    if struct.unpack_from('<Q', raw, 0x30)[0] != counts[1]:
+        raise ValueError('Sony capacity sector total differs from UFS geometry')
+    updated = bytearray(raw)
+    struct.pack_into('<QQQ', updated, 0x28, *counts)
+    return bytes(updated)
+
+
+def prepare_capacity_update(raw_reader, mapped_reader):
+    import hashlib
+    raw = raw_reader.read_at(CAPACITY_OFFSET, SECTOR)
+    if not raw.startswith(CAPACITY_LABEL):
+        return None
+    if raw_reader.size != mapped_reader.size:
+        raise ValueError('raw and mapped capacities differ')
+    counts = capacity_counts(mapped_reader.read_at(SB_OFFSET, 8192), mapped_reader.size)
+    replacement = capacity_replacement(raw, counts)
+    return {'header_sha256': hashlib.sha256(raw_reader.read_at(0, SECTOR)).hexdigest(),
+            'size': raw_reader.size, 'before': raw.hex(), 'after': replacement.hex()}
+
+
+def apply_capacity_update(path, plan):
+    """Apply after the encrypted mapping and loop device have been released."""
+    import hashlib
+    from .block import RawReader
+    original = bytes.fromhex(plan['before'])
+    replacement = bytes.fromhex(plan['after'])
+    if capacity_replacement(original, struct.unpack_from('<QQQ', replacement, 0x28)) != replacement:
+        raise ValueError('invalid pending Sony capacity update')
+    with RawReader(path) as reader:
+        if (reader.size != plan['size'] or
+                hashlib.sha256(reader.read_at(0, SECTOR)).hexdigest() != plan['header_sha256']):
+            raise ValueError('Sony backing identity changed before capacity synchronization')
+        current = reader.read_at(CAPACITY_OFFSET, SECTOR)
+    if current not in (original, replacement):
+        raise ValueError('Sony capacity sector changed before synchronization')
+    with open(path, 'r+b', buffering=0) as f:
+        fd = f.fileno()
+        if hashlib.sha256(os.pread(fd, SECTOR, 0)).hexdigest() != plan['header_sha256']:
+            raise ValueError('Sony backing identity changed before write')
+        current = os.pread(fd, SECTOR, CAPACITY_OFFSET)
+        if current not in (original, replacement):
+            raise ValueError('Sony capacity sector changed before write')
+        if current != replacement:
+            if os.pwrite(fd, replacement, CAPACITY_OFFSET) != SECTOR:
+                raise OSError('short Sony capacity sector write')
+        os.fsync(fd)
+        if os.pread(fd, SECTOR, CAPACITY_OFFSET) != replacement:
+            raise OSError('Sony capacity sector readback mismatch')

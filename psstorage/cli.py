@@ -21,40 +21,110 @@ def management(argv):
     a = sub.add_parser('mount', help='mount an image or block device (read-only by default)')
     a.add_argument('source'); a.add_argument('target')
     a.add_argument('--fuse-bin', help='path to upstream fuse-ufs binary')
+    a.add_argument('--profile', choices=['ps5'], help='explicit experimental SonyUFS profile')
+    a.add_argument('--allocator', choices=['default', 'sony'], default='default',
+                   help='experimental Sony PS4/PS5 region allocation (requires --rw --profile ps5)')
+    a.add_argument('--writeback-mib', type=int, help='ordered writeback epoch size in MiB (0 disables; driver default 128)')
+    a.add_argument('--sync-writeback', action='store_true', help='disable asynchronous epoch submission for comparison')
+    a.add_argument('--mount-timeout', type=float, help='FUSE startup timeout in seconds (PS5: 180, ordinary UFS: 15)')
     a.add_argument('--rw', '--read-write', dest='read_write', action='store_true',
-                   help='EXPERIMENTAL: permit writes to a disposable image only')
+                   help='EXPERIMENTAL: permit writes to an image or offline PS5 block device')
     a.add_argument('--allow-other', action='store_true', help='allow other users subject to original permissions')
-    sub.add_parser('status', help='list managed mounts')
+    a = sub.add_parser('open', aliases=['unlock'], help='open a decrypted block mapping without FUSE')
+    a.add_argument('source')
+    a.add_argument('--rw', '--read-write', dest='read_write', action='store_true',
+                   help='EXPERIMENTAL: permit raw writes to offline backing storage')
+    a = sub.add_parser('close', aliases=['lock'], help='close a standalone mapping by its original source')
+    a.add_argument('source')
+    sub.add_parser('status', help='list managed mounts and standalone mappings')
     a = sub.add_parser('umount', aliases=['unmount'], help='release managed mount and backing devices')
     a.add_argument('target')
+    a = sub.add_parser('bgft-cleanup', help='inspect or finalize completed title transfer tasks')
+    a.add_argument('--source', required=True, help='managed SonyUFS mountpoint')
+    a.add_argument('titles', nargs='+', help='explicit completed title IDs')
+    a.add_argument('--apply', action='store_true', help='write changes to disposable image')
+    a.add_argument('--destination-verified', action='store_true', help='confirm destination was independently verified and flushed')
+    a.add_argument('--evidence-dir', help='new host directory for original PDB evidence')
+    for op in ('list', 'backup', 'verify', 'restore'):
+        a = sub.add_parser(op, help=op + ' title archives')
+        a.add_argument('--source', required=True)
+        if op != 'list':
+            a.add_argument('titles', nargs='*')
+            verbosity = a.add_mutually_exclusive_group()
+            verbosity.add_argument('--quiet', action='store_true', help='suppress progress logs')
+            verbosity.add_argument('--verbose', action='store_true', help='show every file, including small metadata')
+        if op in ('backup', 'restore'):
+            a.add_argument('--output', required=True)
+            a.add_argument('--dry-run', action='store_true')
+            a.add_argument('--checkpoint-mib', type=int, default=256, help='durable transfer checkpoint interval in MiB (default: 256)')
+            a.add_argument('--preserve-inode-identity', action='store_true',
+                           help='experimental: capture or restore exact native inode numbers and generations')
+        if op == 'restore':
+            a.add_argument('--package-identity-only', action='store_true',
+                           help='preserve exact inode identity only for package files and their hardlinks; requires --preserve-inode-identity')
+            a.add_argument('--allow-cross-volume-identity', action='store_true',
+                           help='experimental: allow different filesystem IDs with matching geometry; requires --preserve-inode-identity')
+            a.add_argument('--support-source', help='original managed PS4 source mount for exact support directory metadata; requires --preserve-inode-identity')
+            a.add_argument('--resume', action='store_true', help='continue a journaled restore on the same backing storage')
+            a.add_argument('--readback', action='store_true', help='also hash destination files once after flushing')
+            bgft = a.add_mutually_exclusive_group()
+            bgft.add_argument('--preserve-bgft', dest='sanitize_bgft', action='store_false',
+                              help='restore original BGFT and PlayGo files (default)')
+            bgft.add_argument('--sanitize-bgft', action='store_true',
+                              help='omit only Magicka-owned BGFT pairs referenced by its PlayGo PDBs; never rewrite PlayGo')
+            a.set_defaults(sanitize_bgft=False)
+        if op == 'backup':
+            a.add_argument('--all', action='store_true')
+            a.add_argument('--resume', action='store_true', help='resume durable partial files, verify completed archives, or migrate a legacy library index')
+        a.add_argument('--json', action='store_true', help='machine-readable output (default)')
     args = p.parse_args(argv)
     try:
         if args.command == 'info':
             with RawReader(args.source) as r:
                 result = inspect(r, derive(r, read_master()))
+        elif args.command in ('open', 'unlock'):
+            if args.read_write:
+                print('WARNING: raw metadata writes can corrupt backing storage; keep a verified backup.',
+                      file=sys.stderr)
+            result = manager.open_mapping(args.source, read_write=args.read_write)
+        elif args.command in ('close', 'lock'):
+            manager.close_mapping(args.source)
+            result = {'closed': args.source}
         elif args.command == 'mount':
             if args.read_write:
-                print('WARNING: experimental UFS writes can corrupt the image; use a disposable clone.',
+                print('WARNING: experimental UFS writes can corrupt the backing storage; keep a verified backup.',
                       file=sys.stderr)
             result = manager.mount(args.source, args.target, args.fuse_bin, args.allow_other,
-                                   read_write=args.read_write)
+                                   read_write=args.read_write, **({'profile': args.profile} if args.profile else {}),
+                                   **({'mount_timeout': args.mount_timeout} if args.mount_timeout is not None else {}),
+                                   **({'allocator': args.allocator} if args.allocator != 'default' else {}),
+                                   **({'writeback_mib': args.writeback_mib} if args.writeback_mib is not None else {}),
+                                   **({'sync_writeback': True} if args.sync_writeback else {}))
+        elif args.command in ('list', 'backup', 'verify', 'restore'):
+            from .titles import command
+            result = command(args)
+        elif args.command == 'bgft-cleanup':
+            from .bgft import managed_cleanup
+            result = managed_cleanup(args.source, args.titles, apply=args.apply,
+                                     destination_verified=args.destination_verified,
+                                     evidence_dir=args.evidence_dir)
         elif args.command == 'status':
             result = manager.status()
         else:
             manager.unmount(args.target)
             result = {'unmounted': args.target}
         print(json.dumps(result, indent=2))
-    except (OSError, ValueError, EOFError, RuntimeError, ImportError) as e:
+    except (OSError, ValueError, EOFError, RuntimeError, ImportError, KeyError, TypeError) as e:
         p.exit(1, f'error: {e}\n')
     except KeyboardInterrupt:
         p.exit(130, 'interrupted\n')
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount'):
+    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'open', 'unlock', 'close', 'lock', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore'):
         return management(sys.argv[1:])
     if len(sys.argv) == 1 or sys.argv[1] in ('-h', '--help'):
-        print('Management: psstorage {info,mount,status,umount} --help')
+        print('Management: psstorage {info,mount,status,umount,open,close,bgft-cleanup,list,backup,verify,restore} --help')
         print('Diagnostics: psstorage SOURCE {probe,sample} --help')
         if len(sys.argv) == 1:
             return
