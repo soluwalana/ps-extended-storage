@@ -183,7 +183,7 @@ def load_template(source):
             'incomplete or unexpected template inventory')
     manifest_path = regular_image(root / 'manifest.json')
     manifest = json.loads(manifest_path.read_text())
-    require(manifest.get('schema') == SCHEMA and manifest.get('kind') == 'native-empty-volume',
+    require(manifest.get('schema') == SCHEMA and manifest.get('kind') in ('native-empty-volume', 'native-stripped-volume'),
             'unsupported template manifest')
     require(manifest['content']['algorithm'] == ALGORITHM, 'unsupported template fingerprint')
     image = regular_image(root / 'volume.img')
@@ -194,7 +194,7 @@ def load_template(source):
 def verify(source, master):
     image, manifest = load_template(source)
     with RawReader(image) as reader:
-        require(describe(reader, master) == manifest['volume'], 'template identity mismatch')
+        require(describe(reader, master, empty=manifest['kind']=='native-empty-volume') == manifest['volume'], 'template identity mismatch')
         require(sparse_content(reader) == manifest['content'], 'template content mismatch')
     return {'status': 'verified', **manifest}
 
@@ -204,13 +204,13 @@ def instantiate(source, output, master):
     output = Path(output).absolute()
     with RawReader(image) as reader:
         before = snapshot_stat(reader.fd)
-        require(describe(reader, master) == manifest['volume'], 'template identity mismatch')
+        require(describe(reader, master, empty=manifest['kind']=='native-empty-volume') == manifest['volume'], 'template identity mismatch')
         print('Instantiating and verifying encrypted image clone.', file=sys.stderr)
         content = copy_checked(reader, output, manifest['content'])
         try:
             require(snapshot_stat(reader.fd) == before, 'template changed during clone')
             with RawReader(output) as copied:
-                require(describe(copied, master) == manifest['volume'], 'clone identity mismatch')
+                require(describe(copied, master, empty=manifest['kind']=='native-empty-volume') == manifest['volume'], 'clone identity mismatch')
         except BaseException:
             output.unlink()
             raise
@@ -248,7 +248,21 @@ def restore_image(template, source, output, mountpoint, title, placement, ps5_ti
     require(title.startswith('CUSA'), 'one PS4 CUSA title is required')
     require(all(t.startswith('PPSA') for t in ps5_titles) and
             len(set(ps5_titles)) == len(ps5_titles), 'PS5 titles must be unique PPSA IDs')
+    archive_path, archive = archives(source,[title],hash_payload=False)[0]
+    binding = archive.get('volume_template')
+    if template is None:
+        require(binding is not None,'legacy archive requires --template')
+        template = archive_path.parent/'volume-templates'/binding['id']
+    if placement is None:
+        require('placement' in archive,'legacy archive requires --placement')
+        placement = archive['placement']
     _, manifest = load_template(template)
+    if binding is not None:
+        require(binding['id']==manifest['volume']['header_sha256'] and
+                binding['content_sha256']==manifest['content']['sha256'],
+                'archive template association mismatch')
+        selected_plan = placement if isinstance(placement,dict) else json.loads(Path(placement).read_text())
+        require(selected_plan==archive['placement'],'explicit placement differs from archive')
     check_archive(source, title, placement, manifest['volume'])
     if ps5_titles:
         archives(source, ps5_titles, hash_payload=False)
@@ -304,11 +318,11 @@ def add_parser(sub):
     a.add_argument('--source', required=True)
     a.add_argument('--output', required=True)
     a = ops.add_parser('restore', help='instantiate, mount and restore one PS4 title plus optional PS5 titles')
-    a.add_argument('--template', required=True)
+    a.add_argument('--template', help='override template directory for legacy archives')
     a.add_argument('--source', required=True, help='title archive library')
     a.add_argument('--output', required=True, help='new regular image file')
     a.add_argument('--mountpoint', required=True, help='existing empty directory')
-    a.add_argument('--placement', required=True)
+    a.add_argument('--placement', help='override placement plan for legacy archives')
     a.add_argument('--fuse-bin')
     a.add_argument('--ps5', nargs='+', default=[], metavar='PPSA')
     a.add_argument('title', help='one CUSA title')

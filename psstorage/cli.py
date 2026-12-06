@@ -60,7 +60,7 @@ def management(argv):
             a.add_argument('--dry-run', action='store_true')
             a.add_argument('--checkpoint-mib', type=int, default=256, help='durable transfer checkpoint interval in MiB (default: 256)')
             a.add_argument('--preserve-inode-identity', action='store_true',
-                           help='experimental: capture or restore exact native inode numbers and generations')
+                           help='capture or restore exact native inode numbers and generations (automatic for managed PS4 backups)')
         if op == 'restore':
             a.add_argument('--exact-placement', metavar='PLAN',
                            help='experimental: replay native PS4 data and indirect block addresses from JSON; requires inode preservation and --readback; cross-volume requires package-only identity')

@@ -316,6 +316,8 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
                      'loop': None, 'mapped': False, 'mount_id': None, 'read_write': read_write, 'profile': profile, 'allocator': allocator, 'writeback_mib': writeback_mib, 'sync_writeback': sync_writeback}
             if mapper_only:
                 state['mapper_only'] = True
+            else:
+                state['fuse_bin'] = fuse
             save(path, state)
         try:
             with RawReader(source) as reader:

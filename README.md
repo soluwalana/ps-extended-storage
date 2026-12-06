@@ -125,3 +125,5 @@ Do not commit keys, console identifiers, proprietary firmware, game content or r
 ### Experimental original-lineage PS4 volume templates
 
 See [volume-template prototype](docs/volume-template.md) for capture, verification, sparse instantiation and one-command image restoration. Requires a native empty image from the original lineage; no re-encryption or physical-device writes.
+
+Managed PS4 backup now automatically captures or verifies the original-lineage template and embeds native placement evidence in the title manifest. PS5-only backup remains portable. See the [experimental workflow and limitations](docs/volume-template.md).

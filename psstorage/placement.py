@@ -75,7 +75,7 @@ def rebind_wire(wire, destination, expected_identity):
 
 
 def load_plan(path, files, selected_ids):
-    plan = json.loads(Path(path).read_text())
+    plan = path if isinstance(path, dict) else json.loads(Path(path).read_text())
     require(plan['schema'] == 1 and plan['title'] in selected_ids and plan['title'].startswith('CUSA'),
             'placement plan must select a restored PS4 title')
     bs, fs = integer(plan['block_size']), integer(plan['fragment_size'])

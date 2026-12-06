@@ -96,3 +96,61 @@ lineage to the console simultaneously.
 - Existing restore semantics and clean-shutdown acknowledgement are unchanged.
   No rekeying, synthetic format, external registration edits or console-side
   changes are attempted.
+
+
+## Automatic template capture during managed backup (experimental)
+
+QZ4 repeated the successful original-lineage PS4 restoration alongside PS5
+titles backed up from an entirely different volume. PS5 archives remain
+portable; only PS4 title archives acquire an automatic template association.
+
+A managed read-only backup containing CUSA titles now:
+
+1. Reads and verifies the source raw header, clean capacity record and mapped
+   geometry. Uses SHA-256 of the original encrypted header as the lineage key.
+2. Verifies an existing volume-templates/<header SHA-256>/ template or
+   builds one before copying any title payload. No source writes.
+3. Scans all allocated inodes and indirect trees and checks exact fragment
+   ownership against all CG allocation bitmaps. Retains the original raw
+   structural and allocated non-payload bytes. Omits only exclusively owned
+   package payload extents of recognized titles on the temporary clone.
+4. Mounts the clone writable with the Sony allocator and removes only known
+   title-owned directory trees and their associated BGFT tasks. Retains shared
+   parent directories, system objects, inode 3 and original identities.
+   Requires clean unmount and a second ownership audit and verifies all
+   omitted extents are free. Publishes a fingerprinted stripped template only
+   after verification. Unlike a native empty baseline, it can retain extra
+   support directories; its native equivalence is not yet demonstrated.
+5. Captures full native identity and dense package placement for each selected
+   PS4 title from the source inode and indirect tables. Stores the template
+   header/content fingerprints and placement plan inside manifest.json.
+   PS5-only backup is unchanged. A legacy completed backup may be enriched
+   with --resume after full source and archive verification; old unfinished
+   journals may need a fresh backup.
+
+    sudo --preserve-env=PS_DRIVE_KEY psstorage backup \
+        --source /mnt/ps5-ro-orig \
+        --output /mnt/devdrive/fuse-backups CUSA00473
+
+    sudo --preserve-env=PS_DRIVE_KEY psstorage template restore \
+        --source /mnt/devdrive/fuse-backups \
+        --output /mnt/devdrive/qz6-ps5.img \
+        --mountpoint /mnt/ps5-template CUSA00473
+
+The template and placement arguments are inferred for new archives. Explicit
+arguments remain supported for older archives. The template directory must
+travel with its associated archive (the association is relative to the title
+library). One template per raw header fingerprint per library; verify on reuse.
+Unsupported geometry, unsupported package placement, unowned or overlapping
+allocations, inconsistent capacity, shared title inodes that cannot be removed,
+and incomplete clone teardown cause failure, not a best-effort image. Failed
+extractions retain an unpublished .capture-* directory for diagnosis. Inspect
+mount status before deleting it. The source must be offline from the console
+and mounted read-only through psstorage. No full raw package copy is made in
+the common exclusively owned case; shared payloads may require temporary
+copying and are not silently omitted. The encrypted template may contain
+non-payload metadata or residual non-package bytes; keep it private.
+
+This initial extractor is deliberately limited to the sampled 64 KiB / 8 KiB
+Sony geometry and current dense PS4 placement replay. The complete extraction
+and console restore from a populated source require native validation.

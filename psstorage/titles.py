@@ -567,7 +567,7 @@ def stable_entry(e):
     return {k: val for k, val in e.items() if k not in ('sha256', 'atime_ns')}
 
 
-def check_resume(v, path, title, es, *, progress=None):
+def check_resume(v, path, title, es, *, progress=None, association=None):
     """Reuse only a complete, verified archive matching the current source."""
     manifest = verify_archive(path, expected_title=title, progress=progress)
     # Legacy archives can be enriched only after verifying their original
@@ -602,6 +602,13 @@ def check_resume(v, path, title, es, *, progress=None):
                               len(decode_native_inode(old[k])))):
                 old[k] = new[k]
                 changed = True
+    if association:
+        for key,value in association.items():
+            require(key not in manifest or manifest[key]==value,
+                    'resume volume or placement differs: '+title)
+            if key not in manifest:
+                manifest[key] = value
+                changed = True
     if changed:
         atomic_json(path / 'manifest.json', manifest)
     return manifest
@@ -609,7 +616,7 @@ def check_resume(v, path, title, es, *, progress=None):
 
 def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=None,
            checkpoint=DEFAULT_INTERVAL, source_identity=None, native_required=False,
-           preserve_inode_identity=False):
+           preserve_inode_identity=False, volume_context=None):
     if progress:
         progress.log('backup: discovering titles and building source inventory')
     v = Volume(root)
@@ -620,8 +627,16 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
     plans = [(row, entries(v, [(r, 'title') for r in row['roots']] +
                            [(r, 'transfer-evidence') for r in row['transfer_tasks']],
                            native_required=native_required,
-                           preserve_inode_identity=preserve_inode_identity))
+                           preserve_inode_identity=preserve_inode_identity or
+                           (volume_context is not None and row['title_id'].startswith('CUSA'))))
              for row in chosen]
+    associations = {}
+    if volume_context is not None and any(row['title_id'].startswith('CUSA') for row,_ in plans):
+        from .volume_capture import association
+        if not dry_run:
+            out = safe_host_dir(out, create=True)
+            require(out.stat().st_dev != v.dev, 'backup must be on separate host storage')
+        associations = association(v.root, out, inventory, plans, volume_context, dry_run=dry_run)
     reused = {}
     journals = {}
     for index, (row, es) in enumerate(plans, 1):
@@ -650,6 +665,10 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
             binding = {'kind': 'backup', 'source': source_identity or identity(v.root),
                        'output': str(out), 'title': title,
                        'inventory': fingerprint([stable_entry(e) for e in es])}
+            if title in associations:
+                # Identity and exact placement are bound even for dry-run.
+                binding['volume_template_id'] = associations[title]['volume_template']['id']
+                binding['placement_sha256'] = fingerprint(associations[title]['placement'])
             j = Journal(jp, binding, resume=resume, interval=checkpoint, inspect=True)
             journals[title] = j
     total = sum(e['size'] - journals[row['title_id']].offset(e['path'], e['size'])
@@ -668,7 +687,7 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
     require(total <= st.f_bavail * st.f_frsize, 'insufficient archive capacity')
     # One-time migration for a fully published v1 library. Never use this
     # shortcut for partial stages, new copies, or ordinary v2 resume.
-    if resume and not preserve_inode_identity and legacy_library(out) and len(reused) == len(plans) and all(
+    if resume and not preserve_inode_identity and not associations and legacy_library(out) and len(reused) == len(plans) and all(
             reused[row['title_id']] == out / row['title_id'] and not native_required
             for row, _ in plans):
         if progress:
@@ -680,7 +699,7 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
         if title in reused:
             if progress:
                 progress.log(f'resume: checking {title} {reused[title].name}')
-            check_resume(v, reused[title], title, es, progress=progress)
+            check_resume(v, reused[title], title, es, progress=progress, association=associations.get(title))
     reports = []
     completed_bytes = 0
     for index, (row, es) in enumerate(plans, 1):
@@ -758,10 +777,11 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
         after = entries(v, [(r, 'title') for r in row['roots']] +
                         [(r, 'transfer-evidence') for r in row['transfer_tasks']],
                         native_required=native_required,
-                        preserve_inode_identity=preserve_inode_identity)
+                        preserve_inode_identity=preserve_inode_identity or title in associations)
         require([stable_entry(e) for e in es] == [stable_entry(e) for e in after],
                 'source inventory changed during backup')
-        manifest = {**row, 'schema_version': SCHEMA, 'complete': True, 'entries': es}
+        manifest = {**row, 'schema_version': SCHEMA, 'complete': True, 'entries': es,
+                    **associations.get(title,{})}
         atomic_json(stage / 'manifest.json', manifest)
         verify_archive(stage, expected_title=title, progress=progress)
         if progress:
@@ -907,6 +927,13 @@ def verify_archive(path, expected_title=None, *, progress=None, hash_payload=Tru
     for e in manifest['entries']:
         validate_entry(e, title, by_path)
     require(by_path, 'empty archive')
+    if 'volume_template' in manifest or 'placement' in manifest:
+        from .placement import load_plan
+        binding = manifest['volume_template']
+        require(title.startswith('CUSA') and set(binding)=={'id','content_sha256'} and
+                all(isinstance(v,str) and re.fullmatch('[0-9a-f]{64}',v) for v in binding.values()),
+                'invalid volume template association')
+        load_plan(manifest['placement'], {rel:(None,e,None) for rel,e in by_path.items() if e['type']=='file'}, {title})
     if progress and hash_payload:
         progress.phase(f'{title} archive verification', sum(e.get('size', 0) for e in by_path.values()))
     for rel, e in by_path.items():
@@ -1433,6 +1460,14 @@ def managed(source, writable=False):
         flush.backing = Path(state['source']).resolve(strict=True)
         flush.identity = identity(flush.backing)
         flush.allocator = state.get('allocator', 'default')
+        flush.read_write = state['read_write']
+        flush.mapper = '/dev/mapper/' + state['name']
+        flush.fuse_bin = state.get('fuse_bin')
+        if not flush.fuse_bin and state.get('fuse_pid') and manager.process_start(state['fuse_pid']) == state.get('fuse_start'):
+            try:
+                flush.fuse_bin = os.readlink('/proc/'+str(state['fuse_pid'])+'/exe')
+            except OSError:
+                pass
         yield root,flush
         check()
 
@@ -1476,4 +1511,5 @@ def command(args):
             return backup(root,args.output,args.titles,dry_run=args.dry_run,
                           resume=args.resume,progress=progress,
                           checkpoint=args.checkpoint_mib*1024**2,source_identity=flush.identity,
-                          native_required=True, preserve_inode_identity=args.preserve_inode_identity)
+                          native_required=True, preserve_inode_identity=args.preserve_inode_identity,
+                          volume_context=flush)
