@@ -23,7 +23,7 @@ def management(argv):
     a.add_argument('--fuse-bin', help='path to upstream fuse-ufs binary')
     a.add_argument('--profile', choices=['ps5'], help='explicit experimental SonyUFS profile')
     a.add_argument('--allocator', choices=['default', 'sony'], default='default',
-                   help='experimental Sony PS4 region allocation (requires --rw --profile ps5)')
+                   help='experimental Sony PS4/PS5 region allocation (requires --rw --profile ps5)')
     a.add_argument('--mount-timeout', type=float, help='FUSE startup timeout in seconds (PS5: 180, ordinary UFS: 15)')
     a.add_argument('--rw', '--read-write', dest='read_write', action='store_true',
                    help='EXPERIMENTAL: permit writes to an image or offline PS5 block device')

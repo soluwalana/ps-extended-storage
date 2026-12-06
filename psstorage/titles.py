@@ -26,6 +26,7 @@ CHUNK = 16 * 1024 * 1024
 SCHEMA = 1
 LIBRARY_SCHEMA = 2
 NATIVE_INODE = 'user.psstorage.inode-v1'
+PACKAGE_HINT = 'user.psstorage.package-v1'
 NATIVE_DIRENT = 'user.psstorage.dirent-v1.'
 NATIVE_FIELDS = ('native_inode', 'native_dirent')
 ROOTS = tuple(prefix + suffix for prefix in ('', 'ps5/') for suffix in (
@@ -202,6 +203,18 @@ def apply_native_inode(path, entry):
     if 'native_inode' in entry:
         os.setxattr(path, NATIVE_INODE, decode_native_inode(entry['native_inode']),
                     follow_symlinks=False)
+
+
+def sony_ps5_payload(entry):
+    # Small split-package descriptors do not merit a fresh 128 MiB region.
+    return (package_entry(entry) and entry['path'].startswith('ps5/') and
+            entry.get('size', 0) >= 128 * 1024**2)
+
+
+def prepare_payload(path, entry, allocator):
+    apply_native_inode(path, entry)
+    if allocator == 'sony' and sony_ps5_payload(entry):
+        os.setxattr(path, PACKAGE_HINT, b'\x05', follow_symlinks=False)
 
 
 def apply_native_dirent(path, entry):
@@ -636,7 +649,7 @@ def validate_entry(e, title, by_path):
     if attrs is not None:
         for k, value in attrs.items():
             require(isinstance(k, str) and k and '\0' not in k, 'invalid xattr name')
-            require(k != NATIVE_INODE and not k.startswith(NATIVE_DIRENT),
+            require(k not in (NATIVE_INODE, PACKAGE_HINT) and not k.startswith(NATIVE_DIRENT),
                     'synthetic metadata must not be stored as a native xattr')
             base64.b64decode(value, validate=True)
     if 'native_inode' in e:
@@ -858,7 +871,7 @@ def set_attrs(path, entry):
 
 def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=None,
             readback=False, resume=False, checkpoint=DEFAULT_INTERVAL,
-            journal_path=None, destination_identity=None, native_required=False):
+            journal_path=None, destination_identity=None, native_required=False, allocator='default'):
     if progress:
         progress.log('restore: validating manifests and metadata; payload SHA-256 checked during copy')
     v = Volume(output)
@@ -900,6 +913,10 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     if native_required and any('native_inode' in e for e in
                                list(dirs.values())+[e for _,e,_ in files.values()]):
         read_native_attrs(v.root, {'type':'directory','path':'.'}, required=True)
+    require(allocator in ('default', 'sony'), 'unsupported restore allocator')
+    if allocator == 'sony' and any(sony_ps5_payload(e) for _,e,_ in files.values()):
+        require(os.getxattr(v.root, PACKAGE_HINT, follow_symlinks=False) == b'\x00',
+                'upgrade driver: Sony PS5 package hint unavailable')
     # Destination title paths must be absent, including stale task registrations.
     for task_parent in TASK_ROOTS:
         for rel in v.children(task_parent):
@@ -913,6 +930,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     separate(v.root, journal_path.resolve())
     binding = {'kind': 'restore', 'destination': destination_identity or identity(v.root),
                'archives': [[str(p), fingerprint(m)] for p,m in selected]}
+    if allocator == 'sony':
+        binding['allocator'] = allocator
     journal = Journal(journal_path, binding, resume=resume, interval=checkpoint, inspect=True)
     owned_dirs = set(journal.data['directories'])
     require(owned_dirs <= dirs.keys() and journal.data['files'].keys() <= files.keys(),
@@ -1017,7 +1036,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                 digest=hashlib.sha256(raw).hexdigest() if raw is not None else e['sha256']
                 copy_file(fs.path(rel),path,digest,raw=raw,progress=progress,label=rel,readback=False,
                           journal=journal,size=len(raw) if raw is not None else e['size'],sync=sync,
-                          prepare=(lambda p: apply_native_inode(p,e)) if 'native_inode' in e else None)
+                          prepare=lambda p: prepare_payload(p,e,allocator))
                 require(path.stat().st_size == (len(raw) if raw is not None else e['size']),
                         'destination size mismatch: ' + rel)
                 set_attrs(path,e)
@@ -1102,6 +1121,7 @@ def managed(source, writable=False):
             check()
         flush.backing = Path(state['source']).resolve(strict=True)
         flush.identity = identity(flush.backing)
+        flush.allocator = state.get('allocator', 'default')
         yield root,flush
         check()
 
@@ -1118,7 +1138,8 @@ def command(args):
                            progress=progress,readback=args.readback,resume=args.resume,
                            checkpoint=args.checkpoint_mib*1024**2,
                            journal_path=manager.restore_journal(flush.backing, flush.identity),
-                           destination_identity=flush.identity,native_required=True)
+                           destination_identity=flush.identity,native_required=True,
+                           allocator=flush.allocator)
     with managed(args.source) as (root,flush):
         if op=='list':
             return discover(root)

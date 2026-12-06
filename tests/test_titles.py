@@ -456,3 +456,22 @@ from psstorage.titles import require as original_require
 
 if __name__=='__main__':
     unittest.main()
+
+
+class SonyPayloadHintTests(unittest.TestCase):
+    def test_large_ps5_packages_are_hinted_without_changing_inode_flags(self):
+        from psstorage.titles import sony_ps5_payload, prepare_payload, PACKAGE_HINT
+        from unittest.mock import patch
+        from pathlib import Path
+        entry = {'type': 'file', 'path': 'ps5/user/app/PPSA00001/app_02.pkg',
+                 'size': 128 * 1024**2}
+        self.assertTrue(sony_ps5_payload(entry))
+        self.assertFalse(sony_ps5_payload({**entry, 'size': 65536}))
+        self.assertFalse(sony_ps5_payload({**entry, 'path': 'user/app/CUSA00001/app.pkg'}))
+        with patch('psstorage.titles.os.setxattr') as setxattr:
+            prepare_payload(Path('/test/package'), entry, 'sony')
+            setxattr.assert_called_once_with(Path('/test/package'), PACKAGE_HINT, b'\x05',
+                                             follow_symlinks=False)
+            setxattr.reset_mock()
+            prepare_payload(Path('/test/package'), entry, 'default')
+            setxattr.assert_not_called()
