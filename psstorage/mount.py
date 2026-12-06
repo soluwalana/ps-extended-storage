@@ -16,7 +16,7 @@ import sys
 import time
 import uuid
 from .block import RawReader
-from .extended import derive, inspect, read_master
+from .extended import derive, inspect, read_master, prepare_capacity_update, apply_capacity_update
 from .ufs import MAGIC_OFFSET, SB_OFFSET, MAGIC
 
 STATE = Path('/run/psstorage')
@@ -169,6 +169,18 @@ def cleanup(path, state):
     state['mount_id'] = None
     save(path, state)
     wait_for_fuse(path, state)
+    # Only a successfully mounted, cleanly shut down Sony writer may publish
+    # plaintext capacity accounting. Save the plan before closing the mapper
+    # so a failed detach or raw update is retryable.
+    if (state.get('read_write') and state.get('profile') == 'ps5' and
+            state.get('shutdown_confirmed') and state['mapped'] and
+            'capacity_update' not in state):
+        mapper = '/dev/mapper/' + state['name']
+        with RawReader(state['source']) as raw, RawReader(mapper) as mapped:
+            state['capacity_update'] = prepare_capacity_update(raw, mapped)
+        save(path, state)
+        if state['capacity_update'] is None:
+            print('Sony plaintext capacity record not recognized; leaving it unchanged.', file=sys.stderr)
     if state['mapped']:
         if os.path.exists('/dev/mapper/' + state['name']):
             run('cryptsetup', 'close', state['name'])
@@ -182,6 +194,14 @@ def cleanup(path, state):
             run('losetup', '--detach', state['loop'])
         state['loop'] = None
         save(path, state)
+    if state.get('capacity_update') is not None:
+        if stat.S_ISBLK(os.stat(state['source']).st_mode):
+            check_block_write(state['source'])
+        else:
+            if run('losetup', '-j', state['source']):
+                raise RuntimeError('loop attachment remains; retry capacity synchronization after detach')
+        apply_capacity_update(state['source'], state['capacity_update'])
+        print('Sony plaintext capacity accounting synchronized and verified.', file=sys.stderr)
     path.unlink()
     path.with_suffix('.log').unlink(missing_ok=True)
     shutdown_status_path(path, state).unlink(missing_ok=True)
