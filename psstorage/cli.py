@@ -24,7 +24,7 @@ def management(argv):
     a.add_argument('--profile', choices=['ps5'], help='explicit experimental SonyUFS profile')
     a.add_argument('--mount-timeout', type=float, help='FUSE startup timeout in seconds (PS5: 180, ordinary UFS: 15)')
     a.add_argument('--rw', '--read-write', dest='read_write', action='store_true',
-                   help='EXPERIMENTAL: permit writes to a disposable image only')
+                   help='EXPERIMENTAL: permit writes to an image or offline PS5 block device')
     a.add_argument('--allow-other', action='store_true', help='allow other users subject to original permissions')
     sub.add_parser('status', help='list managed mounts')
     a = sub.add_parser('umount', aliases=['unmount'], help='release managed mount and backing devices')
@@ -48,7 +48,7 @@ def management(argv):
             a.add_argument('--dry-run', action='store_true')
             a.add_argument('--checkpoint-mib', type=int, default=256, help='durable transfer checkpoint interval in MiB (default: 256)')
         if op == 'restore':
-            a.add_argument('--resume', action='store_true', help='continue a journaled restore on the same image')
+            a.add_argument('--resume', action='store_true', help='continue a journaled restore on the same backing storage')
             a.add_argument('--readback', action='store_true', help='also hash destination files once after flushing')
         if op == 'backup':
             a.add_argument('--all', action='store_true')
@@ -61,7 +61,7 @@ def management(argv):
                 result = inspect(r, derive(r, read_master()))
         elif args.command == 'mount':
             if args.read_write:
-                print('WARNING: experimental UFS writes can corrupt the image; use a disposable clone.',
+                print('WARNING: experimental UFS writes can corrupt the backing storage; keep a verified backup.',
                       file=sys.stderr)
             result = manager.mount(args.source, args.target, args.fuse_bin, args.allow_other,
                                    read_write=args.read_write, **({'profile': args.profile} if args.profile else {}),

@@ -143,6 +143,32 @@ class WriteGuardTests(unittest.TestCase):
                         run.assert_not_called()
                 self.assertFalse(list(state.glob('*.json')))
 
+    def test_physical_write_guard(self):
+        import json
+        cases = [
+            ({'name':'/dev/sdc','ro':False,'mountpoints':[None]}, None),
+            ({'name':'/dev/sdc','ro':True,'mountpoints':[None]}, 'read-only'),
+            ({'name':'/dev/sdc','ro':False,'mountpoints':['/mnt/other']}, 'mounted'),
+            ({'name':'/dev/sdc','ro':False,'mountpoints':[None],
+              'children':[{'name':'/dev/dm-0'}]}, 'dependent devices'),
+        ]
+        for row, error in cases:
+            with self.subTest(row=row), patch.object(mount, 'run',
+                    return_value=json.dumps({'blockdevices':[row]})):
+                if error:
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        mount.check_block_write('/dev/sdc')
+                else:
+                    mount.check_block_write('/dev/sdc')
+
+    def test_physical_writable_backing(self):
+        import stat
+        from types import SimpleNamespace
+        with patch.object(mount.os, 'stat',
+                          return_value=SimpleNamespace(st_mode=stat.S_IFBLK)):
+            self.assertTrue(mount.writable_backing({'source':'/dev/sdc','loop':None}))
+            self.assertFalse(mount.writable_backing({'source':'/dev/sdc','loop':'/dev/loop7'}))
+
     def test_cli_flags(self):
         from psstorage.cli import management
         for flag in ([], ['--rw'], ['--read-write']):

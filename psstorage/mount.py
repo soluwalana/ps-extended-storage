@@ -19,6 +19,7 @@ from .extended import derive, inspect, read_master
 from .ufs import MAGIC_OFFSET, SB_OFFSET, MAGIC
 
 STATE = Path('/run/psstorage')
+JOURNALS = Path('/var/lib/psstorage')
 
 
 def run(*args, data=None):
@@ -142,6 +143,39 @@ def cleanup(path, state):
     path.with_suffix('.log').unlink(missing_ok=True)
 
 
+def check_block_write(source):
+    """Reject mounted, read-only or layered block devices before opening a writer."""
+    rows = json.loads(run('lsblk', '--json', '--paths', '--output',
+                          'NAME,RO,MOUNTPOINTS', '--', source))['blockdevices']
+    if len(rows) != 1:
+        raise RuntimeError('cannot establish exclusive block device access')
+    row = rows[0]
+    if row.get('ro') not in (False, 0, '0'):
+        raise RuntimeError('block device is read-only')
+    if any(row.get('mountpoints') or []) or row.get('children'):
+        raise RuntimeError('block device is mounted or has dependent devices; release them first')
+
+
+def writable_backing(state):
+    """A managed writer must still point at the expected backing type."""
+    s = os.stat(state['source'])
+    return ((stat.S_ISREG(s.st_mode) and bool(state['loop'])) or
+            (stat.S_ISBLK(s.st_mode) and not state['loop']))
+
+
+def restore_journal(backing, binding):
+    if backing.is_file():
+        return backing.with_name(backing.name + '.psstorage-restore.json')
+    # A physical disk has no ordinary host directory beside it. Keep durable
+    # checkpoints outside /dev and outside the filesystem being restored.
+    JOURNALS.mkdir(mode=0o700, exist_ok=True)
+    s = JOURNALS.lstat()
+    if not stat.S_ISDIR(s.st_mode) or s.st_uid != 0 or s.st_mode & 0o077:
+        raise RuntimeError('unsafe restore journal directory: ' + str(JOURNALS))
+    key = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+    return JOURNALS / ('restore-' + key + '.json')
+
+
 def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False, profile=None, mount_timeout=None):
     if profile not in (None, 'ps5'):
         raise ValueError('unsupported filesystem profile')
@@ -165,15 +199,21 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
                 raise RuntimeError(f'missing dependency: {command}')
         source_stat = os.stat(source)
         is_image = stat.S_ISREG(source_stat.st_mode)
+        is_block = stat.S_ISBLK(source_stat.st_mode)
+        if not (is_image or is_block):
+            raise ValueError('expected regular disk image or Linux block device')
         # Reserve the source before slow probe or FUSE startup.
         with locked():
             if read_write:
-                if not is_image:
-                    raise ValueError('experimental --rw requires a regular disk image')
-                if not source_stat.st_mode & 0o222:
-                    raise ValueError('image has no write permission bits; use a disposable writable clone')
-                if run('losetup', '-j', source):
-                    raise RuntimeError('image already has a loop device; release it before --rw')
+                if is_image:
+                    if not source_stat.st_mode & 0o222:
+                        raise ValueError('image has no write permission bits; use a disposable writable clone')
+                    if run('losetup', '-j', source):
+                        raise RuntimeError('image already has a loop device; release it before --rw')
+                else:
+                    if profile != 'ps5':
+                        raise ValueError('physical --rw requires --profile ps5')
+                    check_block_write(source)
             # Prevent a second managed mount while a writer exists (including hardlink aliases).
             for existing in STATE.glob('*.json'):
                 try:
@@ -184,10 +224,14 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
                 if read_write or other.get('read_write', False):
                     try:
                         same = os.path.samefile(source, other['source'])
+                        if is_block and not same:
+                            other_stat = os.stat(other['source'])
+                            same = (stat.S_ISBLK(other_stat.st_mode) and
+                                    source_stat.st_rdev == other_stat.st_rdev)
                     except FileNotFoundError:
                         same = False
                     if same:
-                        raise RuntimeError('source already managed; unmount it before sharing a writable image')
+                        raise RuntimeError('source already managed; unmount it before sharing a writable backing')
             state = {'source': source, 'target': target, 'name': 'psstorage-' + uuid.uuid4().hex,
                      'loop': None, 'mapped': False, 'mount_id': None, 'read_write': read_write, 'profile': profile}
             save(path, state)

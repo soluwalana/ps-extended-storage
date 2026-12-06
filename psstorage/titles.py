@@ -975,7 +975,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
         journal.remove()
         return {**report,'status':'restored','native_validation':'required'}
     except Exception as exc:
-        raise RuntimeError('restore incomplete; resume only on the same healthy disposable clone: '+str(exc)) from exc
+        raise RuntimeError('restore incomplete; resume only on the same healthy backing storage: '+str(exc)) from exc
 
 
 @contextmanager
@@ -991,9 +991,9 @@ def managed(source, writable=False):
                     'not the intended managed SonyUFS mount')
             if writable:
                 require(state['read_write'] and 'rw' in now['options'] and
-                        state['loop'] and Path(state['source']).is_file() and
+                        manager.writable_backing(state) and
                         state.get('profile')=='ps5',
-                        'restore requires writable disposable image mounted with --profile ps5')
+                        'restore requires a managed writable image or block device mounted with --profile ps5')
             return now
         check()
         def flush():
@@ -1012,11 +1012,12 @@ def command(args):
     if op=='verify':
         return verify(args.source,args.titles,progress=progress)
     if op=='restore':
+        from . import mount as manager
         with managed(args.output,writable=True) as (root,flush):
             return restore(args.source,root,args.titles,dry_run=args.dry_run,sync=flush,
                            progress=progress,readback=args.readback,resume=args.resume,
                            checkpoint=args.checkpoint_mib*1024**2,
-                           journal_path=flush.backing.with_name(flush.backing.name+'.psstorage-restore.json'),
+                           journal_path=manager.restore_journal(flush.backing, flush.identity),
                            destination_identity=flush.identity)
     with managed(args.source) as (root,flush):
         if op=='list':
