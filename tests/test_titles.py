@@ -62,6 +62,19 @@ class TitleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'lacks native identity'):
                 identity_preflight(Volume(self.dst), {'test': {'path': 'test'}}, {})
 
+    def test_ps4_support_entries_are_directory_only(self):
+        from psstorage.bgft import Volume
+        from psstorage.titles import support_entries, PS4_SUPPORT_DIRS
+        self.put('system_data/temp/move/playgo/unrelated', b'not part of archive')
+        rows = support_entries(Volume(self.src))
+        self.assertEqual({e['path'] for e in rows},
+                         set(PS4_SUPPORT_DIRS) | {'system_data'})
+        self.assertTrue(all(e['type'] == 'directory' and e['role'] == 'parent'
+                            for e in rows))
+        self.assertNotIn('ps5/user', {e['path'] for e in rows})
+        self.assertNotIn('system_data/temp/move/playgo/unrelated',
+                         {e['path'] for e in rows})
+
     def test_discovery(self):
         rows=discover(self.src)['titles']
         self.assertEqual([r['title_id'] for r in rows],[MAG,PS5])
