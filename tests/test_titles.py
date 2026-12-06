@@ -575,3 +575,38 @@ class SonyPayloadHintTests(unittest.TestCase):
             setxattr.reset_mock()
             prepare_payload(Path('/test/package'), entry, 'default')
             setxattr.assert_not_called()
+
+    def test_ps4_creation_hint_requires_native_flags_and_no_exact_identity(self):
+        import base64
+        import struct
+        from psstorage.titles import sony_ps4_payload, package_creation, CREATE_PS4_PACKAGE
+        from unittest.mock import call, patch
+        from pathlib import Path
+
+        native = base64.b64encode(struct.pack('<I', 0x60000000) + bytes(44)).decode('ascii')
+        entry = {'type': 'file', 'path': 'user/app/CUSA00001/app.pkg',
+                 'native_inode': native, 'size': 65536}
+        path = Path('/test/package.pkg')
+        self.assertTrue(sony_ps4_payload(entry))
+        self.assertFalse(sony_ps4_payload({**entry, 'path': 'user/app/CUSA00001/app.json'}))
+        self.assertFalse(sony_ps4_payload({**entry, 'native_inode':
+            base64.b64encode(struct.pack('<I', 0x06000000) + bytes(44)).decode('ascii')}))
+        with patch('psstorage.titles.os.path.lexists', return_value=False), \
+                patch('psstorage.titles.os.setxattr') as xattr:
+            with package_creation(path, entry, 'sony', False):
+                xattr.assert_called_once_with(path.parent, CREATE_PS4_PACKAGE, b'package.pkg',
+                                              follow_symlinks=False)
+            self.assertEqual(xattr.call_args_list, [
+                call(path.parent, CREATE_PS4_PACKAGE, b'package.pkg', follow_symlinks=False),
+                call(path.parent, CREATE_PS4_PACKAGE, b'', follow_symlinks=False)])
+            xattr.reset_mock()
+            with package_creation(path, entry, 'sony', True):
+                pass
+            with package_creation(path, entry, 'default', False):
+                pass
+            xattr.assert_not_called()
+        with patch('psstorage.titles.os.path.lexists', return_value=True), \
+                patch('psstorage.titles.os.setxattr') as xattr:
+            with package_creation(path, entry, 'sony', False):
+                pass
+            xattr.assert_not_called()
