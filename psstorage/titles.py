@@ -894,6 +894,8 @@ def verify_archive(path, expected_title=None, *, progress=None, hash_payload=Tru
     require(TITLE.fullmatch(title) and title == (expected_title or path.name) and
             manifest['schema_version'] == SCHEMA and manifest['complete'] is True,
             'invalid/incomplete manifest')
+    if 'sony_reserved' in manifest:
+        validate_reserved(manifest['sony_reserved'])
     fs = Volume(archive.path('filesystem'))
     by_path = {}
     for e in manifest['entries']:
