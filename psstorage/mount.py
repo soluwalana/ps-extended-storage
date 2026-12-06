@@ -220,13 +220,17 @@ def restore_journal(backing, binding):
     return JOURNALS / ('restore-' + key + '.json')
 
 
-def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False, profile=None, mount_timeout=None, allocator='default'):
+def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False, profile=None, mount_timeout=None, allocator='default', writeback_mib=None, sync_writeback=False):
     if profile not in (None, 'ps5'):
         raise ValueError('unsupported filesystem profile')
     if allocator not in ('default', 'sony'):
         raise ValueError('unsupported allocator')
     if allocator == 'sony' and (profile != 'ps5' or not read_write):
         raise ValueError('--allocator sony requires --rw --profile ps5')
+    if writeback_mib is not None and (type(writeback_mib) is not int or not 0 <= writeback_mib <= 4096):
+        raise ValueError('writeback epoch must be between 0 and 4096 MiB')
+    if not read_write and (writeback_mib is not None or sync_writeback):
+        raise ValueError('writeback options require --rw')
     if mount_timeout is None:
         mount_timeout = 180 if profile == 'ps5' else 15
     if not isinstance(mount_timeout, (int, float)) or not 0 < mount_timeout <= 3600:
@@ -281,7 +285,7 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
                     if same:
                         raise RuntimeError('source already managed; unmount it before sharing a writable backing')
             state = {'source': source, 'target': target, 'name': 'psstorage-' + uuid.uuid4().hex,
-                     'loop': None, 'mapped': False, 'mount_id': None, 'read_write': read_write, 'profile': profile, 'allocator': allocator}
+                     'loop': None, 'mapped': False, 'mount_id': None, 'read_write': read_write, 'profile': profile, 'allocator': allocator, 'writeback_mib': writeback_mib, 'sync_writeback': sync_writeback}
             save(path, state)
         try:
             with RawReader(source) as reader:
@@ -315,6 +319,8 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
                 with log.open('ab') as output:
                     child = subprocess.Popen([fuse, *(['--profile', profile] if profile else []),
                                               *(['--allocator', allocator] if allocator != 'default' else []),
+                                              *(['--writeback-mib', str(writeback_mib)] if writeback_mib is not None else []),
+                                              *(['--sync-writeback'] if sync_writeback else []),
                                               *(['--shutdown-status', str(shutdown_status_path(path, state))]
                                                 if read_write else []),
                                               '-f', '-o', opts, mapper, target],
