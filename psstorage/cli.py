@@ -56,7 +56,7 @@ def management(argv):
             bgft.add_argument('--preserve-bgft', dest='sanitize_bgft', action='store_false',
                               help='restore original BGFT and PlayGo files (default)')
             bgft.add_argument('--sanitize-bgft', action='store_true',
-                              help='omit only the exact SH1 BGFT task pair; never rewrite PlayGo')
+                              help='omit only Magicka-owned BGFT pairs referenced by its PlayGo PDBs; never rewrite PlayGo')
             a.set_defaults(sanitize_bgft=False)
         if op == 'backup':
             a.add_argument('--all', action='store_true')

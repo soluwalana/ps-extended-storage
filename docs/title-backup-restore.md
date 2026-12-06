@@ -73,10 +73,13 @@ metadata verification after unmount before any native testing.
 
 Archive and restore original BGFT task PDBs and PlayGo files without
 alteration by default. `--preserve-bgft` is an explicit alias for the
-default. `--sanitize-bgft` omits only the SH1 task directory
-`user/bgft/task/10000001` for CUSA02421, and only if both archived
-PDBs match the exact sizes and SHA-256 fingerprints recorded in the SH
-injection tool. A reused task ID or different payload is preserved.
+default. `--sanitize-bgft` reads field 0xf431a in Magicka
+(CUSA02421) PlayGo d0/d1 PDBs and resolves each canonical
+/mnt/ext0/user/bgft/task/<id> reference to its archived task.
+It omits only complete referenced d0/d1 pairs whose records both identify
+Magicka, plus the corresponding now-empty task directory. Task IDs
+and byte hashes are not hard-coded; all archive hashes still undergo
+integrity checks. Unreferenced tasks and other titles' tasks are preserved.
 No PlayGo references are stripped, no CRCs recomputed, and no unrelated
 task is removed. Existing destination task conflicts still block restore.
 The policy is bound to the restore journal; old blanket-sanitization
@@ -196,4 +199,4 @@ Writable mounts require the updated foreground FUSE3 driver. The manager records
 
 ### Native modification revision and optional BGFT preservation
 
-New managed backups use `user.psstorage.inode-v2`, which appends the native 64-bit `modrev` to the original 40-byte metadata. PS4 package restores require v2; re-extract from the original Sony-written source, or use verified `backup --resume` enrichment if the original inventory and bytes match. Generation numbers and block pointers are not copied. Restore preserves BGFT task pairs and original PlayGo PDB bytes by default. `--sanitize-bgft` is limited to the exact SH1 pair described above. Task ID conflicts are rejected, not remapped or overwritten. The option is bound to the resume journal. It does not synthesize missing task data or copy tasks absent from the selected archives. Native validation is required.
+New managed backups use `user.psstorage.inode-v2`, which appends the native 64-bit `modrev` to the original 40-byte metadata. PS4 package restores require v2; re-extract from the original Sony-written source, or use verified `backup --resume` enrichment if the original inventory and bytes match. Generation numbers and block pointers are not copied. Restore preserves BGFT task pairs and original PlayGo PDB bytes by default. `--sanitize-bgft` is limited to Magicka's referenced, Magicka-owned task pairs as described above. Task ID conflicts are rejected, not remapped or overwritten. The option is bound to the resume journal. It does not synthesize missing task data or copy tasks absent from the selected archives. Native validation is required.

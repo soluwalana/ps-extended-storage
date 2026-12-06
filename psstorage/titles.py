@@ -858,36 +858,57 @@ def verify(source, titles=(), *, progress=None):
         for _,m in archives(source,titles,progress=progress)]}
 
 
-# Exact SG2 task replayed in SH1; see fuse-ufs/scripts/ps5-bgft-injection.py.
-SH1_TASK = 'user/bgft/task/10000001'
+# SH1 established the duplicate-title issue for Magicka, not for all titles.
 SH1_TITLE = 'CUSA02421'
-SH1_FILES = {
-    'd0.pdb': (2165, '72cad893dc1d75c80da1a8f2f123fd7882bc4306c9bacd34b3c36ffc14fc48fe'),
-    'd1.pdb': (369, '55ec048bf9caf0be8239245011a30c285ff73253b0f5c0f28199919705d2e6a1'),
-}
 
 
-def sh1_omissions(manifest, fs):
-    """Exclude only the exact two-file SH1 task, never a reused task ID."""
+def magicka_bgft_omissions(manifest, fs):
+    """Resolve Magicka's PlayGo references to its own archived task pairs."""
     if manifest['title_id'] != SH1_TITLE:
         return set()
     entries_by_path = {e['path']: e for e in manifest['entries']}
-    root = entries_by_path.get(SH1_TASK, {})
-    if root.get('type') != 'directory' or root.get('role') != 'transfer-evidence':
-        return set()
-    expected = {SH1_TASK + '/' + name for name in SH1_FILES}
-    if {p for p in entries_by_path if p.startswith(SH1_TASK + '/')} != expected:
-        return set()
-    for name, (size, digest) in SH1_FILES.items():
-        rel = SH1_TASK + '/' + name
-        e = entries_by_path[rel]
-        if (e.get('type'), e.get('role'), e.get('size'), e.get('sha256')) != (
-                'file', 'transfer-evidence', size, digest):
-            return set()
+    referenced = set()
+    for rel, e in entries_by_path.items():
+        parts = rel.split('/')
+        if (e['type'] != 'file' or e['role'] != 'title' or not e['size'] or
+                len(parts) != 6 or parts[:3] != ['user', 'playgo', 'app'] or
+                rel_owner(rel) != SH1_TITLE or parts[4] != '00' or
+                parts[5] not in ('d0.pdb', 'd1.pdb')):
+            continue
         raw = read_small(fs, rel)
-        require(len(raw) == size and hashlib.sha256(raw).hexdigest() == digest,
-                'SH1 candidate archive bytes differ: ' + rel)
-    return expected | {SH1_TASK}
+        require(hashlib.sha256(raw).hexdigest() == e['sha256'],
+                'PlayGo archive metadata hash mismatch: ' + rel)
+        pdb = PDB.parse(raw)
+        if pdb.version != 1:
+            continue
+        for ref in pdb.values(REF_FIELD):
+            if not ref.startswith(TASK_REF):
+                continue
+            ident = ref[len(TASK_REF):]
+            if not ident.isascii() or not TASK_ID.fullmatch(ident.decode('ascii')):
+                continue
+            referenced.add(TASK + '/' + ident.decode('ascii'))
+    omissions = set()
+    for task in referenced:
+        root = entries_by_path.get(task, {})
+        if root.get('type') != 'directory' or root.get('role') != 'transfer-evidence':
+            continue
+        pair = {task + '/d0.pdb', task + '/d1.pdb'}
+        if {p for p in entries_by_path if p.startswith(task + '/')} != pair:
+            continue
+        owners = []
+        for rel in sorted(pair):
+            e = entries_by_path[rel]
+            if e['type'] != 'file' or e['role'] != 'transfer-evidence':
+                break
+            raw = read_small(fs, rel)
+            require(len(raw) == e['size'] and hashlib.sha256(raw).hexdigest() == e['sha256'],
+                    'BGFT archive metadata hash mismatch: ' + rel)
+            owners.append(task_owner(PDB.parse(raw)))
+        if len(owners) == 2 and owners[0] == owners[1] and owners[0][0] == SH1_TITLE:
+            # Omit the directory too: an empty task shell is not a valid task.
+            omissions.update(pair | {task})
+    return omissions
 
 
 def set_attrs(path, entry):
@@ -916,7 +937,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
         separate(p.resolve(), v.root)
         require(p.stat().st_dev != v.dev, 'archive must be on separate host storage')
         fs = Volume(p / 'filesystem')
-        omissions = sh1_omissions(m, fs) if sanitize_bgft else set()
+        omissions = magicka_bgft_omissions(m, fs) if sanitize_bgft else set()
         for e in m['entries']:
             rel = e['path']
             if rel in omissions:
@@ -957,7 +978,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     # the old blanket sanitizer's journals.
     binding['preserve_bgft'] = True
     if sanitize_bgft:
-        binding['sanitize_bgft'] = 'sh1-exact-v1'
+        binding['sanitize_bgft'] = 'magicka-referenced-v1'
     journal = Journal(journal_path, binding, resume=resume, interval=checkpoint, inspect=True)
     owned_dirs = set(journal.data['directories'])
     # Existing task IDs may never be overwritten. On resume, only accept
@@ -1136,7 +1157,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
             if 'native_dirent' in e:
                 require(os.getxattr(p.parent,NATIVE_DIRENT+p.name,follow_symlinks=False)==bytes([e['native_dirent']]),
                         'restored Sony dirent mismatch: '+rel)
-        # Archived transfer tasks are preserved except the exact opt-in SH1 omission.
+        # Archived transfer tasks are preserved except opt-in Magicka referenced pairs.
         # Existing unrelated registrations remain untouched.
         if progress:
             progress.log('restore complete; native validation required')

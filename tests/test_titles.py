@@ -283,8 +283,9 @@ class TitleTests(unittest.TestCase):
         for rel in (PLAY, TASK+'/d0.pdb', TASK+'/d1.pdb'):
             self.assertEqual((self.dst/rel).read_bytes(), (self.src/rel).read_bytes())
 
-    def test_sanitize_bgft_preserves_reused_task_id(self):
+    def test_sanitize_bgft_preserves_unreferenced_magicka_task(self):
         from psstorage import titles
+        self.put(PLAY, PDB(1, ((REF_FIELD, TASK_REF+b'10000009'), (1,b'opaque'))).encode())
         with patch.object(titles, 'require', side_effect=lambda ok,msg:
                 None if msg in ('backup must be on separate host storage',
                                  'archive must be on separate host storage') else original_require(ok,msg)):
@@ -294,29 +295,34 @@ class TitleTests(unittest.TestCase):
         for rel in (PLAY, TASK+'/d0.pdb', TASK+'/d1.pdb'):
             self.assertEqual((self.dst/rel).read_bytes(), (self.src/rel).read_bytes())
 
-    def test_sanitize_bgft_excludes_only_exact_sh1_pair(self):
-        import hashlib
+    def test_sanitize_bgft_excludes_only_referenced_magicka_pair(self):
         from psstorage import titles
-        # Use synthetic PDBs with test-only fingerprints; production hashes
-        # are pinned to the actual SH1 evidence.
-        fingerprints = {}
+        referenced = 'user/bgft/task/10000009'
+        other_title = 'CUSA00473'
+        other_content = 'UP9000-CUSA00473_00-ABCDEFGHIJKLMNOP'
+        other_task = 'user/bgft/task/10000003'
+        other_play = 'user/playgo/app/'+other_content+'/00/d0.pdb'
         for name in ('d0.pdb', 'd1.pdb'):
-            raw = (self.src/TASK/name).read_bytes()
-            fingerprints[name] = (len(raw), hashlib.sha256(raw).hexdigest())
-        unrelated = 'user/bgft/task/10000002'
-        for name in ('d0.pdb', 'd1.pdb'):
-            self.put(unrelated+'/'+name, (self.src/TASK/name).read_bytes())
-        with patch.object(titles, 'SH1_FILES', fingerprints), \
-             patch.object(titles, 'require', side_effect=lambda ok,msg:
+            self.put(referenced+'/'+name, (self.src/TASK/name).read_bytes())
+            self.put(other_task+'/'+name, PDB(0, ((0x7c,other_title.encode()),
+                                                 (0x74,other_content.encode()))).encode())
+        self.put('user/app/'+other_title+'/app.pkg', b'other-payload')
+        self.put(other_play, PDB(1, ((REF_FIELD,TASK_REF+b'10000003'),
+                                    (REF_FIELD,TASK_REF+b'10000009'))).encode())
+        self.put(PLAY, PDB(1, ((REF_FIELD,TASK_REF+b'10000009'),
+                              (REF_FIELD,TASK_REF+b'10000003'), (1,b'opaque'))).encode())
+        with patch.object(titles, 'require', side_effect=lambda ok,msg:
                 None if msg in ('backup must be on separate host storage',
                                  'archive must be on separate host storage') else original_require(ok,msg)):
-            backup(self.src, self.out, [MAG])
-            report = restore(self.out, self.dst, [MAG], sync=lambda: None, sanitize_bgft=True)
-        self.assertFalse((self.dst/TASK).exists())
+            backup(self.src, self.out, [MAG, other_title])
+            report = restore(self.out, self.dst, [MAG, other_title], sync=lambda: None,
+                             sanitize_bgft=True)
+        self.assertFalse((self.dst/referenced).exists())
         self.assertEqual(set(report['omitted_transfer_evidence']),
-                         {TASK, TASK+'/d0.pdb', TASK+'/d1.pdb'})
+                         {referenced, referenced+'/d0.pdb', referenced+'/d1.pdb'})
         self.assertEqual(report['detached_playgo_references'], [])
-        for rel in (PLAY, unrelated+'/d0.pdb', unrelated+'/d1.pdb'):
+        for rel in (PLAY, other_play, TASK+'/d0.pdb', TASK+'/d1.pdb',
+                    other_task+'/d0.pdb', other_task+'/d1.pdb'):
             self.assertEqual((self.dst/rel).read_bytes(), (self.src/rel).read_bytes())
 
     def test_native_revision_versioned_metadata(self):
