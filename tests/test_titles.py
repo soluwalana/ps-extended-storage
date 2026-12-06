@@ -346,6 +346,32 @@ class TitleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'prefix hash mismatch'):
             Journal(jp,binding,resume=True,interval=4).copy(source,dest,'file',source.stat().st_size)
 
+    def test_pipelined_checkpoint_resume_and_digest(self):
+        import hashlib
+        from psstorage.transfer import Journal
+        source = self.dst.parent/'pipeline-source'
+        raw = bytes(range(37))
+        source.write_bytes(raw)
+        dest = self.dst/'pipeline-dest'
+        jp = self.dst.parent/'pipeline.json'
+        binding = {'kind':'pipeline'}
+        j = Journal(jp, binding, interval=10)
+        save = j.save
+        def interrupt():
+            rec = j.record('file')
+            if rec and rec['offset'] == 20:
+                raise KeyboardInterrupt()
+            save()
+        with patch.object(j, 'save', interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                j.copy(source, dest, 'file', len(raw), hashlib.sha256(raw).hexdigest(), chunk=4)
+        self.assertEqual(json.loads(jp.read_text())['files']['file']['offset'], 10)
+        self.assertEqual(dest.read_bytes(), raw[:20])
+        result = Journal(jp, binding, resume=True, interval=10).copy(
+            source, dest, 'file', len(raw), hashlib.sha256(raw).hexdigest(), chunk=4)
+        self.assertEqual(dest.read_bytes(), raw)
+        self.assertEqual(result, hashlib.sha256(raw).hexdigest())
+
     def test_checkpoint_completed_file_reuse(self):
         from psstorage.transfer import Journal
         source=self.src/'user/app'/MAG/'app.pkg'

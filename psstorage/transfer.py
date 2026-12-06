@@ -1,4 +1,6 @@
 """Durable host-side transfer checkpoints for offline, exclusively owned trees."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import hashlib
 import io
 import json
@@ -178,17 +180,33 @@ class Journal:
                 # Bind the newly created file even before the first large chunk.
                 if rec['inode'] is None:
                     checkpoint(False)
-                while pos < size:
-                    n = min(chunk, size - pos, self.interval - pos % self.interval)
-                    data = inp.read(n)
-                    require(len(data) == n, 'short source read: ' + key)
-                    require(out.write(data) == n, 'short destination write: ' + key)
-                    h.update(data)
-                    pos += n
-                    if progress:
-                        progress.advance(n)
-                    if pos < size and pos % self.interval == 0:
-                        checkpoint(False)
+                # One bounded read-ahead buffer overlaps source I/O with
+                # destination writes and hashing. Only this thread advances
+                # the written offset, digest, progress and durable journal.
+                # Join the reader before closing inp, including on failure.
+                def next_size(at):
+                    return min(chunk, size - at, self.interval - at % self.interval)
+
+                pipeline = raw is None and size - pos > chunk
+                with (ThreadPoolExecutor(max_workers=1, thread_name_prefix='psstorage-read')
+                      if pipeline else nullcontext(None)) as reader:
+                    future = reader.submit(inp.read, next_size(pos)) if reader else None
+                    while pos < size:
+                        n = next_size(pos)
+                        data = future.result() if future is not None else inp.read(n)
+                        require(len(data) == n, 'short source read: ' + key)
+                        following = pos + n
+                        # Prefetch can cross a checkpoint, but never publishes
+                        # a digest or a durable offset ahead of the writer.
+                        future = (reader.submit(inp.read, next_size(following))
+                                  if reader and following < size else None)
+                        require(out.write(data) == n, 'short destination write: ' + key)
+                        h.update(data)
+                        pos = following
+                        if progress:
+                            progress.advance(n)
+                        if pos < size and pos % self.interval == 0:
+                            checkpoint(False)
                 if before is not None:
                     after = os.fstat(inp.fileno())
                     require((before.st_ino, before.st_size, before.st_mtime_ns) ==
