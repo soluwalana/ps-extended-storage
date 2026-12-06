@@ -291,6 +291,14 @@ def rebind_identity(entry, destination):
         destination[:8] + raw[8:]).decode('ascii')}
 
 
+def package_identity_paths(files):
+    """Select package inodes and every alias of their canonical hardlinks."""
+    owners = {e.get('hardlink_to', rel) for rel, (_, e, _) in files.items()
+              if package_entry(e)}
+    return {rel for rel, (_, e, _) in files.items()
+            if e.get('hardlink_to', rel) in owners}
+
+
 def identity_preflight(v, dirs, files):
     """Check the entire plan before any directory or payload is created."""
     root = read_identity(v.root)
@@ -1048,7 +1056,11 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
             readback=False, resume=False, checkpoint=DEFAULT_INTERVAL,
             journal_path=None, destination_identity=None, native_required=False, allocator='default',
             sanitize_bgft=False, preserve_inode_identity=False, support_source=None,
-            allow_cross_volume_identity=False):
+            allow_cross_volume_identity=False, package_identity_only=False):
+    require(not package_identity_only or preserve_inode_identity,
+            '--package-identity-only requires --preserve-inode-identity')
+    require(not package_identity_only or support_source is None,
+            '--package-identity-only conflicts with --support-source')
     require(not allow_cross_volume_identity or preserve_inode_identity,
             '--allow-cross-volume-identity requires --preserve-inode-identity')
     if progress:
@@ -1077,7 +1089,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                     require(e['role']==dirs[rel]['role']=='parent' and
                             all(e[k]==dirs[rel][k] for k in ('mode','uid','gid','xattrs')),
                             'shared parent attributes conflict')
-                    if preserve_inode_identity:
+                    if preserve_inode_identity and not package_identity_only:
                         require(e.get('native_identity') == dirs[rel].get('native_identity'),
                                 'shared parent identity conflict: ' + rel)
                 else:
@@ -1110,14 +1122,23 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                         'support source identity conflict: ' + rel)
             else:
                 dirs[rel] = e
+    exact_dirs = set(dirs) if preserve_inode_identity and not package_identity_only else set()
+    exact_files = (package_identity_paths(files) if package_identity_only else set(files)) \
+        if preserve_inode_identity else set()
+    if package_identity_only:
+        require(exact_files, '--package-identity-only requires at least one package')
+        if progress:
+            progress.log(f'restore: preserving exact identity for {len(exact_files)} package paths only')
     # Only the destination-bound creation request is rebound. The source
     # manifests, support-source checks, and archive fingerprints remain original.
     if allow_cross_volume_identity:
         destination = read_identity(v.root)
-        for rel, e in {**dirs, **{rel: e for rel, (_, e, _) in files.items()}}.items():
+        for rel, e in {**{rel: dirs[rel] for rel in exact_dirs},
+                       **{rel: files[rel][1] for rel in exact_files}}.items():
             require('native_identity' in e, 'archive lacks native identity: ' + rel)
-        dirs = {rel: rebind_identity(e, destination) for rel, e in dirs.items()}
-        files = {rel: (fs, rebind_identity(e, destination), raw)
+        dirs = {rel: rebind_identity(e, destination) if rel in exact_dirs else e
+                for rel, e in dirs.items()}
+        files = {rel: (fs, rebind_identity(e, destination) if rel in exact_files else e, raw)
                  for rel, (fs, e, raw) in files.items()}
         if progress:
             progress.log('restore: cross-volume identity override; retaining geometry, inode and generation')
@@ -1146,6 +1167,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
         binding['preserve_inode_identity'] = True
     if allow_cross_volume_identity:
         binding['allow_cross_volume_identity'] = True
+    if package_identity_only:
+        binding['package_identity_only'] = True
     if portable_ps4:
         binding['portable_ps4_inode'] = 'bitmap-home-v1'
     if support_source is not None:
@@ -1196,7 +1219,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                     e['hardlink_to'].lower().endswith(('.pkg','.pfs')),
                     'payload hardlink target must be payload')
     if preserve_inode_identity:
-        identity_preflight(v, dirs, files)
+        identity_preflight(v, {rel: dirs[rel] for rel in sorted(exact_dirs)},
+                           {rel: files[rel] for rel in sorted(exact_files)})
     # Conservative capacity bound, including fragment rounding, directories and
     # indirect blocks. The driver remains authoritative for actual ENOSPC.
     st = os.statvfs(v.root)
@@ -1221,6 +1245,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
               'sanitize_bgft': sanitize_bgft,
               'preserve_inode_identity': preserve_inode_identity,
               'allow_cross_volume_identity': allow_cross_volume_identity,
+              'package_identity_only': package_identity_only,
+              'exact_identity_paths': len(exact_dirs) + len(exact_files),
               'restored_transfer_evidence': sorted(rel for rel,(_,e,_) in files.items()
                                                    if e['role']=='transfer-evidence'),
               'native_modrev_entries': sum(len(decode_native_inode(e['native_inode'])) == 48
@@ -1252,7 +1278,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
         for rel,e in sorted(newdirs.items(),key=lambda x:x[0].count('/')):
             if v.path(rel,missing=True) is None:
                 path = v.root/rel
-                with exact_creation(path, e, preserve_inode_identity):
+                with exact_creation(path, e, rel in exact_dirs):
                     path.mkdir(mode=0o700)
         sync()
         def priority(item):
@@ -1285,8 +1311,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                 expected[rel]=e['sha256']
             else:
                 digest=hashlib.sha256(raw).hexdigest() if raw is not None else e['sha256']
-                with exact_creation(path, e, preserve_inode_identity), \
-                        package_creation(path, e, allocator, preserve_inode_identity):
+                with exact_creation(path, e, rel in exact_files), \
+                        package_creation(path, e, allocator, rel in exact_files):
                     copy_file(fs.path(rel),path,digest,raw=raw,progress=progress,label=rel,readback=False,
                               journal=journal,size=len(raw) if raw is not None else e['size'],sync=sync,
                               prepare=lambda p: prepare_payload(p,e,allocator))
@@ -1329,7 +1355,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
         for rel,e in list(newdirs.items())+[(p,e) for p,(_,e,_) in files.items()]:
             p=v.path(rel)
             s=p.stat()
-            if preserve_inode_identity:
+            if rel in exact_dirs or rel in exact_files:
                 verify_identity(p, e)
             require((stat.S_IMODE(s.st_mode),s.st_uid,s.st_gid,s.st_mtime_ns)==
                     (e['mode'],e['uid'],e['gid'],e['mtime_ns']), 'restored attributes mismatch: '+rel)
@@ -1404,7 +1430,8 @@ def command(args):
                            destination_identity=flush.identity,native_required=True,
                            allocator=flush.allocator, sanitize_bgft=args.sanitize_bgft,
                            preserve_inode_identity=args.preserve_inode_identity, support_source=support_root,
-                           allow_cross_volume_identity=args.allow_cross_volume_identity)
+                           allow_cross_volume_identity=args.allow_cross_volume_identity,
+                           package_identity_only=args.package_identity_only)
     with managed(args.source) as (root,flush):
         if op=='list':
             return discover(root)
