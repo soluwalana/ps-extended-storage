@@ -62,6 +62,39 @@ class TitleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'lacks native identity'):
                 identity_preflight(Volume(self.dst), {'test': {'path': 'test'}}, {})
 
+    def test_cross_volume_identity_rebind_retains_geometry_and_inode(self):
+        import base64
+        import struct
+        from psstorage.bgft import Volume
+        from psstorage.titles import (identity_preflight, rebind_identity, exact_creation,
+                                     INODE_FREE, NATIVE_IDENTITY, CREATE_IDENTITY)
+        root = struct.pack('<8I', 1, 2, 26624, 425984, 8192, 16, 2, 1)
+        original = struct.pack('<8I', 99, 98, 26624, 425984, 8192, 16, 123, 456)
+        entry = {'path': 'test', 'native_identity': base64.b64encode(original).decode()}
+        rebound = rebind_identity(entry, root)
+        expected = root[:8] + original[8:]
+        self.assertEqual(base64.b64decode(rebound['native_identity']), expected)
+        self.assertEqual(base64.b64decode(entry['native_identity']), original)
+        different_geometry = struct.pack('<8I', 1, 2, 13312, 425984, 8192, 16, 2, 1)
+        with self.assertRaisesRegex(ValueError, 'geometry differs'):
+            rebind_identity(entry, different_geometry)
+        with patch('psstorage.titles.os.getxattr', side_effect=lambda p, name, **kw:
+                   root if name == NATIVE_IDENTITY else b'\x01') as get:
+            with self.assertRaisesRegex(ValueError, 'identity or geometry differs'):
+                identity_preflight(Volume(self.dst), {'test': entry}, {})
+            identity_preflight(Volume(self.dst), {'test': rebound}, {})
+            get.assert_any_call(self.dst, INODE_FREE + '123', follow_symlinks=False)
+        with patch('psstorage.titles.os.getxattr', side_effect=lambda p, name, **kw:
+                   root if name == NATIVE_IDENTITY else b'\x00'):
+            with self.assertRaisesRegex(ValueError, 'already allocated'):
+                identity_preflight(Volume(self.dst), {'test': rebound}, {})
+        with patch('psstorage.titles.os.getxattr', return_value=expected), \
+                patch('psstorage.titles.os.setxattr') as setxattr:
+            with exact_creation(self.dst / 'test', rebound, True):
+                setxattr.assert_called_once_with(self.dst, CREATE_IDENTITY,
+                                                 expected + b'test', follow_symlinks=False)
+            setxattr.assert_called_with(self.dst, CREATE_IDENTITY, b'', follow_symlinks=False)
+
     def test_ps4_support_entries_are_directory_only(self):
         from psstorage.bgft import Volume
         from psstorage.titles import support_entries, PS4_SUPPORT_DIRS
