@@ -176,9 +176,13 @@ def restore_journal(backing, binding):
     return JOURNALS / ('restore-' + key + '.json')
 
 
-def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False, profile=None, mount_timeout=None):
+def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False, profile=None, mount_timeout=None, allocator='default'):
     if profile not in (None, 'ps5'):
         raise ValueError('unsupported filesystem profile')
+    if allocator not in ('default', 'sony'):
+        raise ValueError('unsupported allocator')
+    if allocator == 'sony' and (profile != 'ps5' or not read_write):
+        raise ValueError('--allocator sony requires --rw --profile ps5')
     if mount_timeout is None:
         mount_timeout = 180 if profile == 'ps5' else 15
     if not isinstance(mount_timeout, (int, float)) or not 0 < mount_timeout <= 3600:
@@ -233,7 +237,7 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
                     if same:
                         raise RuntimeError('source already managed; unmount it before sharing a writable backing')
             state = {'source': source, 'target': target, 'name': 'psstorage-' + uuid.uuid4().hex,
-                     'loop': None, 'mapped': False, 'mount_id': None, 'read_write': read_write, 'profile': profile}
+                     'loop': None, 'mapped': False, 'mount_id': None, 'read_write': read_write, 'profile': profile, 'allocator': allocator}
             save(path, state)
         try:
             with RawReader(source) as reader:
@@ -265,7 +269,9 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
             child = None
             try:
                 with log.open('ab') as output:
-                    child = subprocess.Popen([fuse, *(['--profile', profile] if profile else []), '-f', '-o', opts, mapper, target],
+                    child = subprocess.Popen([fuse, *(['--profile', profile] if profile else []),
+                                              *(['--allocator', allocator] if allocator != 'default' else []),
+                                              '-f', '-o', opts, mapper, target],
                                              stdin=subprocess.DEVNULL, stdout=output,
                                              stderr=output, start_new_session=True)
                 deadline = time.monotonic() + mount_timeout

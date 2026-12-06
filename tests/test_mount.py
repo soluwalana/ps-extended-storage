@@ -183,6 +183,17 @@ class WriteGuardTests(unittest.TestCase):
             m.assert_called_once_with('/image', '/target', None, False, read_write=False,
                                       profile='ps5', mount_timeout=300.0)
 
+    def test_sony_allocator_cli(self):
+        from psstorage.cli import management
+        with patch.object(mount, 'mount', return_value={}) as m:
+            management(['mount', '/image', '/target', '--rw', '--profile', 'ps5',
+                        '--allocator', 'sony'])
+            m.assert_called_once_with('/image', '/target', None, False, read_write=True,
+                                      profile='ps5', allocator='sony')
+        for kwargs in ({}, {'profile': 'ps5'}, {'read_write': True}):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, 'requires'):
+                mount.mount('/image', '/target', allocator='sony', **kwargs)
+
 
 class ConcurrencyTests(unittest.TestCase):
     def test_shared_read_leases_exclude_writer(self):

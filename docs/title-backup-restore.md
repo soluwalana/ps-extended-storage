@@ -180,3 +180,8 @@ must be corrected before retrying; mismatched durable prefixes are rejected
 rather than silently rewritten. Completed backup archives continue to
 receive full verification on ordinary resume. Backup publication still
 performs the mandatory archive hash pass.
+
+
+### Experimental allocator comparison
+
+Use `psstorage mount SOURCE TARGET --rw --profile ps5 --allocator sony` for the experimental PS4 package placement policy. Omitting the allocator or selecting `--allocator default` retains the existing policy. Both preserve native inode and directory metadata. Sony mode prefers entirely free, aligned 128 MiB payload regions, continues from the preceding logical payload block, and prefers the first indirect root's cylinder group for tables. It falls back when the preferred space is exhausted. No whole-region preallocation or reservation is made, and PS5 package placement is unchanged. Compare identical verified archives on separate copies of the same clean baseline; measure native transfer speed and extent maps after restore. This is an experimental policy, not a guarantee of native compatibility.
