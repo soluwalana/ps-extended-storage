@@ -32,6 +32,7 @@ NATIVE_DIRENT = 'user.psstorage.dirent-v1.'
 NATIVE_FIELDS = ('native_inode', 'native_dirent')
 NATIVE_IDENTITY = 'user.psstorage.identity-v1'
 CREATE_IDENTITY = 'user.psstorage.create-identity-v1'
+CREATE_PS4_PACKAGE = 'user.psstorage.create-ps4-package-v1'
 INODE_FREE = 'user.psstorage.inode-free-v1.'
 ARCHIVE_NATIVE_FIELDS = (*NATIVE_FIELDS, 'native_identity')
 PS4_SUPPORT_DIRS = ('ps5', 'system_data/temp', 'system_data/temp/move',
@@ -222,6 +223,25 @@ def apply_native_inode(path, entry):
     if 'native_inode' in entry:
         raw = decode_native_inode(entry['native_inode'])
         os.setxattr(path, native_inode_name(raw), raw, follow_symlinks=False)
+
+
+def sony_ps4_payload(entry):
+    if not package_entry(entry) or 'native_inode' not in entry:
+        return False
+    flags, = struct.unpack_from('<I', decode_native_inode(entry['native_inode']))
+    return flags & 0x60000000 == 0x60000000
+
+
+@contextmanager
+def package_creation(path, entry, allocator, exact):
+    if exact or allocator != 'sony' or not sony_ps4_payload(entry) or os.path.lexists(path):
+        yield
+        return
+    os.setxattr(path.parent, CREATE_PS4_PACKAGE, os.fsencode(path.name), follow_symlinks=False)
+    try:
+        yield
+    finally:
+        os.setxattr(path.parent, CREATE_PS4_PACKAGE, b'', follow_symlinks=False)
 
 
 def sony_ps5_payload(entry):
@@ -1084,6 +1104,11 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     if allocator == 'sony' and any(sony_ps5_payload(e) for _,e,_ in files.values()):
         require(os.getxattr(v.root, PACKAGE_HINT, follow_symlinks=False) == b'\x00',
                 'upgrade driver: Sony PS5 package hint unavailable')
+    portable_ps4 = allocator == 'sony' and not preserve_inode_identity and any(
+        sony_ps4_payload(e) for _,e,_ in files.values())
+    if portable_ps4:
+        require(os.getxattr(v.root, CREATE_PS4_PACKAGE, follow_symlinks=False) == b'\x01',
+                'upgrade driver: portable Sony PS4 package creation unavailable')
     journal_path = Path(journal_path) if journal_path is not None else v.root.with_name(v.root.name + '.psstorage-restore.json')
     separate(v.root, journal_path.resolve())
     binding = {'kind': 'restore', 'destination': destination_identity or identity(v.root),
@@ -1095,6 +1120,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     binding['preserve_bgft'] = True
     if preserve_inode_identity:
         binding['preserve_inode_identity'] = True
+    if portable_ps4:
+        binding['portable_ps4_inode'] = 'bitmap-home-v1'
     if support_source is not None:
         binding['support_dirs'] = fingerprint([stable_entry(e) for e in supplemental])
     if sanitize_bgft:
@@ -1231,7 +1258,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                 expected[rel]=e['sha256']
             else:
                 digest=hashlib.sha256(raw).hexdigest() if raw is not None else e['sha256']
-                with exact_creation(path, e, preserve_inode_identity):
+                with exact_creation(path, e, preserve_inode_identity), \
+                        package_creation(path, e, allocator, preserve_inode_identity):
                     copy_file(fs.path(rel),path,digest,raw=raw,progress=progress,label=rel,readback=False,
                               journal=journal,size=len(raw) if raw is not None else e['size'],sync=sync,
                               prepare=lambda p: prepare_payload(p,e,allocator))
