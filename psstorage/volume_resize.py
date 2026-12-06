@@ -205,6 +205,13 @@ def free_range(bitmap,start,end):
     return all(bitmap[i//8]&(1<<(i%8)) for i in range(start,end))
 
 
+class RetainedInodesOutsideTarget(ValueError):
+    def __init__(self, inodes, ipg):
+        self.inodes=tuple(sorted(inodes))
+        super().__init__('retained inode outside target CG range: '+str(self.inodes[0]//ipg)
+                         +' (inodes '+', '.join(map(str,self.inodes))+')')
+
+
 def validate_truncation(layout,ncg,size):
     # Dropped groups may contain ONLY their reserved structures; no live
     # inodes, data, indirect tables, xattrs or unidentified allocation.
@@ -276,6 +283,9 @@ def plan_resize(raw,master,target_size,archive=None,placement=None,modulo=False)
     layout=Layout(mapped,desc).scan(set())
     require(layout.size==raw.size//F,'unsupported source filesystem length')
     ncg=newg['ncg']
+    outside=[ino for ino in layout.inodes if ino>=ncg*layout.ipg]
+    if outside:
+        raise RetainedInodesOutsideTarget(outside,layout.ipg)
     validate_truncation(layout,ncg,size)
     oldcss=layout.cssize
     css=ceil(ncg*16,F)*F
