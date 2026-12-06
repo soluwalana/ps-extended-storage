@@ -347,7 +347,7 @@ class WriteGuardTests(unittest.TestCase):
                         '--writeback-mib', '512', '--sync-writeback'])
             m.assert_called_once_with('/image', '/target', None, False, read_write=True,
                                       profile='ps5', writeback_mib=512, sync_writeback=True)
-        with self.assertRaisesRegex(ValueError, 'requires'):
+        with self.assertRaisesRegex(ValueError, 'writeback options require --rw'):
             mount.mount('/image', '/target', writeback_mib=512)
         for size in (-1, 4097):
             with self.assertRaisesRegex(ValueError, 'epoch'):

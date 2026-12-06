@@ -468,8 +468,11 @@ class TitleTests(unittest.TestCase):
             self.assertEqual(pkg.stat().st_ino,inode)
             self.assertEqual(pkg.read_bytes(),b'opaque-payload')
             self.assertFalse(jp.exists())
-            self.assertFalse((self.dst/TASK).exists())
-            self.assertEqual(PDB.parse((self.dst/PLAY).read_bytes()).fields,((1,b'opaque'),))
+            self.assertTrue(result['preserve_bgft'])
+            self.assertEqual(result['omitted_transfer_evidence'], [])
+            self.assertEqual(result['detached_playgo_references'], [])
+            for rel in (PLAY, TASK+'/d0.pdb', TASK+'/d1.pdb'):
+                self.assertEqual((self.dst/rel).read_bytes(), (self.src/rel).read_bytes())
 
     def test_checkpoint_rejects_corrupt_prefix_and_changed_binding(self):
         from psstorage.transfer import Journal
