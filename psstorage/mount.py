@@ -270,7 +270,8 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
         if not mapper_only:
             if not os.path.isdir(target) or os.listdir(target):
                 raise ValueError('mountpoint must be an existing empty directory')
-            fuse = shutil.which(fuse_bin or 'fuse-ufs') or (shutil.which('fuse-ufs-bin') if not fuse_bin else None)
+            from .privilege import fallback_driver
+            fuse = shutil.which(fuse_bin) if fuse_bin else fallback_driver()
             if not fuse:
                 raise RuntimeError('fuse-ufs not found; specify --fuse-bin /path/to/fuse-ufs-bin')
         dependencies = ('losetup', 'cryptsetup', 'lsblk', 'blockdev') if mapper_only else ('losetup', 'cryptsetup', 'umount')

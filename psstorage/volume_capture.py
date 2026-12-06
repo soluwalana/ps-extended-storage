@@ -460,7 +460,8 @@ def resolve_fuse_bin(explicit, inherited):
         found = shutil.which(inherited)
         if found:
             return os.path.abspath(found)
-    found = shutil.which('fuse-ufs') or shutil.which('fuse-ufs-bin')
+    from .privilege import fallback_driver
+    found = fallback_driver()
     require(found is not None,
             'template extraction requires fuse-ufs; specify backup --fuse-bin /path/to/fuse-ufs-bin')
     return os.path.abspath(found)

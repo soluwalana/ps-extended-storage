@@ -14,7 +14,7 @@ pip install -e .
 python -m unittest discover -s tests -v
 ```
 
-Build fuse-ufs separately with Rust >= 1.90 and `make`, then either install it or pass the absolute path to `fuse-ufs-bin`. Mount management requires root; use the virtual environment executable explicitly with sudo. `info` needs only read access to the source.
+Build fuse-ufs separately with Rust >= 1.90 and `make`, then either install it or pass the absolute path to `fuse-ufs-bin`. Mount management requires root. The CLI automatically invokes sudo when needed, using the current Python/venv and preserving only the exported PS_DRIVE_KEY and resolved FUSE driver path. Invoke psstorage directly (without an outer sudo). `info` needs only read access to the source; archive verification does not elevate. Sudo policy must permit the command and the narrow environment preservation.
 
 ## Usage
 

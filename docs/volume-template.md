@@ -200,3 +200,5 @@ valid volume and do not use a PS4 template. One PS4 title per direct restore
 is supported. Manual overrides and resume remain available on managed mounts.
 
 If the source mount predates driver-path recording, or its executable was rebuilt, pass `--fuse-bin /absolute/path/to/fuse-ufs-bin` to `psstorage backup`. Driver resolution occurs before building the temporary extraction image; existing verified templates do not require a second FUSE instance.
+
+The CLI now escalates privileged commands internally when invoked as a normal user. Export PS_DRIVE_KEY once and invoke `psstorage backup` or `psstorage restore` directly. The internal sudo preserves the key variable, resolves the FUSE executable from the caller's PATH before escalation, and keeps the privileged system PATH unchanged. Explicit driver arguments and the source mount's recorded executable retain priority. An outer sudo that already discarded the key cannot be repaired by psstorage. Restrictive sudo policies may disallow the requested preservation.

@@ -133,6 +133,11 @@ def management(argv):
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'open', 'unlock', 'close', 'lock', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore', 'template'):
+        from .privilege import elevate_if_needed
+        try:
+            elevate_if_needed(sys.argv[1:])
+        except (OSError, RuntimeError) as e:
+            sys.exit(f'error: {e}')
         return management(sys.argv[1:])
     if len(sys.argv) == 1 or sys.argv[1] in ('-h', '--help'):
         print('Management: psstorage {info,mount,status,umount,open,close,bgft-cleanup,list,backup,verify,restore,template} --help')
