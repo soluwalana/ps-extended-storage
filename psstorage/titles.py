@@ -34,6 +34,8 @@ NATIVE_IDENTITY = 'user.psstorage.identity-v1'
 CREATE_IDENTITY = 'user.psstorage.create-identity-v1'
 INODE_FREE = 'user.psstorage.inode-free-v1.'
 ARCHIVE_NATIVE_FIELDS = (*NATIVE_FIELDS, 'native_identity')
+PS4_SUPPORT_DIRS = ('ps5', 'system_data/temp', 'system_data/temp/move',
+                    'system_data/temp/move/playgo')
 ROOTS = tuple(prefix + suffix for prefix in ('', 'ps5/') for suffix in (
     'user/app', 'user/patch', 'user/addcont', 'user/addcont_nest',
     'user/appmeta', 'system_data/playgo', 'system_data/priv/appmeta',
@@ -303,6 +305,17 @@ def exact_creation(path, entry, enabled):
         os.setxattr(path.parent, CREATE_IDENTITY, b'', follow_symlinks=False)
 
 
+def support_entries(v, *, native_required=False, preserve_inode_identity=False):
+    roots = []
+    for rel in PS4_SUPPORT_DIRS:
+        p = v.path(rel, missing=True)
+        if p is not None:
+            require(p.is_dir(), 'expected support directory: ' + rel)
+            roots.append((rel, 'parent'))
+    return entries(v, roots, native_required=native_required,
+                   preserve_inode_identity=preserve_inode_identity)
+
+
 def entries(v, roots, *, native_required=False, preserve_inode_identity=False):
     result = {}
     hardlinks = {}
@@ -343,7 +356,11 @@ def entries(v, roots, *, native_required=False, preserve_inode_identity=False):
         for ancestor in reversed(Path(root).parents):
             if str(ancestor) != '.' and str(ancestor) not in result:
                 walk(str(ancestor), 'parent')
-        walk(root, role)
+        if root not in result:
+            walk(root, role)
+        else:
+            require(role == 'parent' and result[root]['role'] == 'parent',
+                    'duplicate inventory root: ' + root)
     return list(result.values())
 
 
@@ -1000,7 +1017,7 @@ def set_attrs(path, entry):
 def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=None,
             readback=False, resume=False, checkpoint=DEFAULT_INTERVAL,
             journal_path=None, destination_identity=None, native_required=False, allocator='default',
-            sanitize_bgft=False, preserve_inode_identity=False):
+            sanitize_bgft=False, preserve_inode_identity=False, support_source=None):
     if progress:
         progress.log('restore: validating manifests and metadata; payload SHA-256 checked during copy')
     v = Volume(output)
@@ -1041,6 +1058,23 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                             'PS4 package archive lacks native modrev: ' + rel +
                             '; re-extract or verify/enrich with backup --resume from the original source')
                 files[rel]=(fs,e,None)
+    if support_source is not None:
+        require(preserve_inode_identity and all(t.startswith('CUSA') for t in selected_ids),
+                'support source requires PS4-only inode identity restoration')
+        support = Volume(support_source)
+        separate(support.root, v.root)
+        # Bind the supplemental directory evidence to the original archive source.
+        for rel, (_, e, _) in files.items():
+            verify_identity(support.path(rel), e)
+        for e in support_entries(support, native_required=native_required,
+                                 preserve_inode_identity=True):
+            rel = e['path']
+            require(rel not in files, 'support directory conflicts with file: ' + rel)
+            if rel in dirs:
+                require(dirs[rel].get('native_identity') == e.get('native_identity'),
+                        'support source identity conflict: ' + rel)
+            else:
+                dirs[rel] = e
     if native_required and any('native_inode' in e for e in
                                list(dirs.values())+[e for _,e,_ in files.values()]):
         read_native_attrs(v.root, {'type':'directory','path':'.'}, required=True)
@@ -1293,14 +1327,21 @@ def command(args):
         return verify(args.source,args.titles,progress=progress)
     if op=='restore':
         from . import mount as manager
-        with managed(args.output,writable=True) as (root,flush):
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            support_root = None
+            if args.support_source:
+                require(Path(args.support_source).resolve() != Path(args.output).resolve(),
+                        'support source must differ from destination')
+                support_root, _ = stack.enter_context(managed(args.support_source))
+            root, flush = stack.enter_context(managed(args.output,writable=True))
             return restore(args.source,root,args.titles,dry_run=args.dry_run,sync=flush,
                            progress=progress,readback=args.readback,resume=args.resume,
                            checkpoint=args.checkpoint_mib*1024**2,
                            journal_path=manager.restore_journal(flush.backing, flush.identity),
                            destination_identity=flush.identity,native_required=True,
                            allocator=flush.allocator, sanitize_bgft=args.sanitize_bgft,
-                           preserve_inode_identity=args.preserve_inode_identity)
+                           preserve_inode_identity=args.preserve_inode_identity, support_source=support_root)
     with managed(args.source) as (root,flush):
         if op=='list':
             return discover(root)
