@@ -281,6 +281,16 @@ def verify_identity(path, entry):
     require(read_identity(path) == expected, 'native inode identity mismatch: ' + entry['path'])
 
 
+def rebind_identity(entry, destination):
+    """Return a restore-only copy; retain geometry, inode and generation."""
+    raw = decode_native_identity(entry['native_identity'])
+    require(len(destination) == 32, 'invalid destination filesystem identity')
+    require(raw[8:24] == destination[8:24],
+            'filesystem geometry differs: ' + entry['path'])
+    return {**entry, 'native_identity': base64.b64encode(
+        destination[:8] + raw[8:]).decode('ascii')}
+
+
 def identity_preflight(v, dirs, files):
     """Check the entire plan before any directory or payload is created."""
     root = read_identity(v.root)
@@ -1037,7 +1047,10 @@ def set_attrs(path, entry):
 def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=None,
             readback=False, resume=False, checkpoint=DEFAULT_INTERVAL,
             journal_path=None, destination_identity=None, native_required=False, allocator='default',
-            sanitize_bgft=False, preserve_inode_identity=False, support_source=None):
+            sanitize_bgft=False, preserve_inode_identity=False, support_source=None,
+            allow_cross_volume_identity=False):
+    require(not allow_cross_volume_identity or preserve_inode_identity,
+            '--allow-cross-volume-identity requires --preserve-inode-identity')
     if progress:
         progress.log('restore: validating manifests and metadata; payload SHA-256 checked during copy')
     v = Volume(output)
@@ -1097,6 +1110,17 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                         'support source identity conflict: ' + rel)
             else:
                 dirs[rel] = e
+    # Only the destination-bound creation request is rebound. The source
+    # manifests, support-source checks, and archive fingerprints remain original.
+    if allow_cross_volume_identity:
+        destination = read_identity(v.root)
+        for rel, e in {**dirs, **{rel: e for rel, (_, e, _) in files.items()}}.items():
+            require('native_identity' in e, 'archive lacks native identity: ' + rel)
+        dirs = {rel: rebind_identity(e, destination) for rel, e in dirs.items()}
+        files = {rel: (fs, rebind_identity(e, destination), raw)
+                 for rel, (fs, e, raw) in files.items()}
+        if progress:
+            progress.log('restore: cross-volume identity override; retaining geometry, inode and generation')
     if native_required and any('native_inode' in e for e in
                                list(dirs.values())+[e for _,e,_ in files.values()]):
         read_native_attrs(v.root, {'type':'directory','path':'.'}, required=True)
@@ -1120,6 +1144,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     binding['preserve_bgft'] = True
     if preserve_inode_identity:
         binding['preserve_inode_identity'] = True
+    if allow_cross_volume_identity:
+        binding['allow_cross_volume_identity'] = True
     if portable_ps4:
         binding['portable_ps4_inode'] = 'bitmap-home-v1'
     if support_source is not None:
@@ -1194,6 +1220,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
               'preserve_bgft': not sanitize_bgft,
               'sanitize_bgft': sanitize_bgft,
               'preserve_inode_identity': preserve_inode_identity,
+              'allow_cross_volume_identity': allow_cross_volume_identity,
               'restored_transfer_evidence': sorted(rel for rel,(_,e,_) in files.items()
                                                    if e['role']=='transfer-evidence'),
               'native_modrev_entries': sum(len(decode_native_inode(e['native_inode'])) == 48
@@ -1376,7 +1403,8 @@ def command(args):
                            journal_path=manager.restore_journal(flush.backing, flush.identity),
                            destination_identity=flush.identity,native_required=True,
                            allocator=flush.allocator, sanitize_bgft=args.sanitize_bgft,
-                           preserve_inode_identity=args.preserve_inode_identity, support_source=support_root)
+                           preserve_inode_identity=args.preserve_inode_identity, support_source=support_root,
+                           allow_cross_volume_identity=args.allow_cross_volume_identity)
     with managed(args.source) as (root,flush):
         if op=='list':
             return discover(root)
