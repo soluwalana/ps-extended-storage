@@ -137,6 +137,70 @@ class CleanupTests(unittest.TestCase):
             run.assert_not_called()
         self.assertTrue(self.path.exists())
 
+class RawMappingTests(unittest.TestCase):
+    def test_open_close_without_fuse(self):
+        from contextlib import nullcontext, ExitStack
+        from unittest.mock import MagicMock
+        from psstorage.ufs import MAGIC
+        for rw in (False, True):
+            with self.subTest(rw=rw), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                source = base / 'image'
+                source.touch()
+                state_dir = base / 'state'
+                state_dir.mkdir()
+                reader = MagicMock()
+                reader.__enter__.return_value.read_at.return_value = MAGIC.to_bytes(4, 'little')
+                commands = []
+                def run(*args, data=None):
+                    commands.append((args, data))
+                    return '/dev/loop7' if '--find' in args else ''
+                with ExitStack() as stack:
+                    for name, kw in {
+                        'STATE': {'new': state_dir},
+                        'locked': {'side_effect': lambda **kw: nullcontext()},
+                        'mount_locked': {'side_effect': lambda *a, **kw: nullcontext()},
+                        'RawReader': {'return_value': reader},
+                        'read_master': {'return_value': b'master'},
+                        'derive': {'return_value': b'key'},
+                        'inspect': {'return_value': {}},
+                        'mounted': {'side_effect': AssertionError('FUSE must not be consulted')},
+                        'run': {'side_effect': run},
+                        'loop_info': {'return_value': {'back-file': str(source)}},
+                        'check_block_write': {},
+                    }.items():
+                        stack.enter_context(patch.object(mount, name, **kw))
+                    stack.enter_context(patch.object(mount.shutil, 'which', side_effect=lambda x: x))
+                    popen = stack.enter_context(patch.object(mount.subprocess, 'Popen'))
+                    state = mount.open_mapping(source, read_write=rw)
+                    self.assertTrue(state['mapper_only'])
+                    self.assertIsNone(state['mount_id'])
+                    self.assertEqual(state['mapper'], '/dev/mapper/' + state['name'])
+                    self.assertEqual(len(list(state_dir.glob('*.json'))), 1)
+                    crypt_cmd, key = next((args, data) for args, data in commands
+                                          if args[:2] == ('cryptsetup', 'open'))
+                    self.assertEqual('--readonly' in crypt_cmd, not rw)
+                    self.assertEqual(key, b'key')
+                    self.assertFalse(mount.status()[0]['mounted'])
+                    with patch.object(mount.os.path, 'exists', return_value=True):
+                        mount.close_mapping(source)
+                    self.assertEqual(commands[-1][0], ('losetup', '--detach', '/dev/loop7'))
+                    self.assertEqual(any(args[0] == 'blockdev' for args, _ in commands), rw)
+                    self.assertFalse(list(state_dir.glob('*.json')))
+                    popen.assert_not_called()
+
+    def test_cli_aliases(self):
+        from psstorage.cli import management
+        for command in ('open', 'unlock'):
+            with patch.object(mount, 'open_mapping', return_value={}) as opened:
+                management([command, '/image', '--rw'])
+                opened.assert_called_once_with('/image', read_write=True)
+        for command in ('close', 'lock'):
+            with patch.object(mount, 'close_mapping') as closed:
+                management([command, '/image'])
+                closed.assert_called_once_with('/image')
+
+
 class LifecycleTests(unittest.TestCase):
     def test_mount_and_rollback(self):
         from contextlib import nullcontext, ExitStack
