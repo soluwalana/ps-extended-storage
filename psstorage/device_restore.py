@@ -107,13 +107,35 @@ def write_exact(fd,data,offset):
         data=data[n:]
 
 
-def deploy(image, requested, binding):
+def confirm_replacement(requested, binding, assume_yes=False):
+    """Require an explicit affirmative response before destructive deployment."""
+    path,_,size,_,_=binding
+    print(f'WARNING: replacing ALL bytes of {path} ({size:,} bytes; {size/10**9:.2f} GB)',
+          file=sys.stderr,flush=True)
+    if str(requested)!=path:
+        print('Requested device: '+str(requested),file=sys.stderr,flush=True)
+    if assume_yes:
+        print('Confirmation supplied by --yes.',file=sys.stderr,flush=True)
+        return
+    require(sys.stdin.isatty(),
+            'interactive confirmation required; use --force --yes for unattended replacement')
+    print('Type yes and press Enter to permanently replace this device [no]: ',
+          end='',file=sys.stderr,flush=True)
+    require(sys.stdin.readline().strip().lower()=='yes',
+            'replacement cancelled; destination has not been written')
+
+
+def deploy(image, requested, binding, *, assume_yes=False):
     """Destructive only after staging succeeded. Read back every byte."""
     path,dev,size,seq,head=binding
     require(target_snapshot(requested)==binding,'target changed before replacement')
     check_offline(path)
     with RawReader(image) as src:
         require(src.size==size,'staged image capacity differs from target')
+        confirm_replacement(requested,binding,assume_yes)
+        # Revalidate after the potentially long interactive pause.
+        require(target_snapshot(requested)==binding,'target changed during confirmation')
+        check_offline(path)
         # Linux O_EXCL on a block device refuses a claimed/mounted device.
         fd=os.open(path,os.O_RDWR|os.O_EXCL|os.O_CLOEXEC)
         try:
@@ -123,7 +145,6 @@ def deploy(image, requested, binding):
                     actual_size==size and diskseq(dev)==seq and
                     hashlib.sha256(os.pread(fd,0x10000,0)).hexdigest()==head and
                     os.stat(requested).st_rdev==dev,'target changed before destructive write')
-            print('WARNING: replacing ALL bytes of '+path,file=sys.stderr,flush=True)
             expected=hashlib.sha256()
             for off in range(0,size,CHUNK):
                 data=src.read_at(off,min(CHUNK,size-off))
@@ -167,6 +188,8 @@ def restore_device(args):
     ps5=[m['title_id'] for _,m in selected if m['title_id'].startswith('PPSA')]
     require(len(ps4)<=1,'direct restore currently supports one PS4 title per operation')
     require(not args.force or ps4,'--force requires a PS4 archive with a volume template')
+    assume_yes=getattr(args,'yes',False)
+    require(not assume_yes or args.force,'--yes requires --force')
     modulo=getattr(args,'experiment_modulo_placement',False)
     require(not modulo or ps4,'--experiment-modulo-placement requires a PS4 archive')
     expected=None
@@ -248,6 +271,8 @@ def restore_device(args):
         mp=Path(tempfile.mkdtemp(prefix='psstorage-device-mount-'))
         try:
             if action=='replace':
+                require(assume_yes or sys.stdin.isatty(),
+                        'interactive confirmation required; use --force --yes for unattended replacement')
                 # No target writes until the entire original-lineage image is
                 # restored, read back, unmounted and identity-checked.
                 host=Path(args.work_dir or ps4[0][0].parent).resolve(strict=True)
@@ -259,7 +284,7 @@ def restore_device(args):
                                               placement,ps5,args.fuse_bin,master,
                                               target_size=initial[2],experiment_modulo=modulo,
                                               support_relocation=support_relocation)
-                    digest=deploy(image,requested,initial)
+                    digest=deploy(image,requested,initial,assume_yes=assume_yes)
                     with RawReader(target) as reader:
                         final=vt.describe(reader,master,empty=False)
                     require(final==restored['volume'],'deployed volume metadata differs from staged image')
