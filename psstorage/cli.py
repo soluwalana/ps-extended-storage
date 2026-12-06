@@ -52,6 +52,8 @@ def management(argv):
         if op == 'restore':
             a.add_argument('--resume', action='store_true', help='continue a journaled restore on the same backing storage')
             a.add_argument('--readback', action='store_true', help='also hash destination files once after flushing')
+            a.add_argument('--preserve-bgft', action='store_true',
+                           help='restore archived BGFT task pairs and preserve original PlayGo references')
         if op == 'backup':
             a.add_argument('--all', action='store_true')
             a.add_argument('--resume', action='store_true', help='resume durable partial files, verify completed archives, or migrate a legacy library index')

@@ -271,6 +271,32 @@ class TitleTests(unittest.TestCase):
         self.assertEqual(PDB.parse((self.dst/PLAY).read_bytes()).fields,((1,b'opaque'),))
         self.assertEqual(len(result['detached_playgo_references']),1)
 
+    def test_preserve_bgft_restores_original_task_and_playgo(self):
+        from psstorage import titles
+        with patch.object(titles, 'require', side_effect=lambda ok,msg:
+                None if msg in ('backup must be on separate host storage',
+                                 'archive must be on separate host storage') else original_require(ok,msg)):
+            backup(self.src, self.out, [MAG])
+            report = restore(self.out, self.dst, [MAG], sync=lambda: None,
+                             preserve_bgft=True)
+        self.assertTrue(report['preserve_bgft'])
+        self.assertEqual(report['detached_playgo_references'], [])
+        for rel in (PLAY, TASK+'/d0.pdb', TASK+'/d1.pdb'):
+            self.assertEqual((self.dst/rel).read_bytes(), (self.src/rel).read_bytes())
+
+    def test_native_revision_versioned_metadata(self):
+        from psstorage.titles import (decode_native_inode, native_inode_name,
+                                      apply_native_inode, NATIVE_INODE, NATIVE_INODE_V2)
+        import base64
+        import struct
+        raw = bytes(40) + struct.pack('<Q', 6)
+        encoded = base64.b64encode(raw).decode()
+        self.assertEqual(decode_native_inode(encoded), raw)
+        self.assertEqual(native_inode_name(raw[:40]), NATIVE_INODE)
+        with patch('psstorage.titles.os.setxattr') as setter:
+            apply_native_inode(self.dst, {'native_inode': encoded})
+            setter.assert_called_once_with(self.dst, NATIVE_INODE_V2, raw, follow_symlinks=False)
+
     def test_interrupted_backup_resumes_partial_file(self):
         from psstorage import titles
         from psstorage.transfer import Journal

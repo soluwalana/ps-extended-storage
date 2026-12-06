@@ -190,3 +190,8 @@ Use `psstorage mount SOURCE TARGET --rw --profile ps5 --allocator sony` for the 
 ### Managed shutdown
 
 Writable mounts require the updated foreground FUSE3 driver. The manager records the driver's PID and Linux start identity, unmounts normally, waits up to 300 seconds for the original process to exit, and requires the driver's per-mount clean shutdown acknowledgement before closing dm-crypt. A missing acknowledgement or timeout leaves the recovery record and mapping intact; inspect the driver log. Read-only mounts wait for process exit without requiring the acknowledgement. Existing records made by older managers lack this handshake and retain legacy cleanup behavior.
+
+
+### Native modification revision and optional BGFT preservation
+
+New managed backups use `user.psstorage.inode-v2`, which appends the native 64-bit `modrev` to the original 40-byte metadata. PS4 package restores require v2; re-extract from the original Sony-written source, or use verified `backup --resume` enrichment if the original inventory and bytes match. Generation numbers and block pointers are not copied. `restore --preserve-bgft` copies the verified archived BGFT task pairs with original PlayGo PDB bytes, rather than stripping their references. The default remains the previous sanitized restore. Task ID conflicts are rejected, not remapped or overwritten. The option is bound to the resume journal. It does not synthesize missing task data or copy tasks absent from the selected archives. Native validation is required.

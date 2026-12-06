@@ -26,6 +26,7 @@ CHUNK = 16 * 1024 * 1024
 SCHEMA = 1
 LIBRARY_SCHEMA = 2
 NATIVE_INODE = 'user.psstorage.inode-v1'
+NATIVE_INODE_V2 = 'user.psstorage.inode-v2'
 PACKAGE_HINT = 'user.psstorage.package-v1'
 NATIVE_DIRENT = 'user.psstorage.dirent-v1.'
 NATIVE_FIELDS = ('native_inode', 'native_dirent')
@@ -173,7 +174,7 @@ def package_entry(e):
 
 def decode_native_inode(encoded):
     raw = base64.b64decode(encoded, validate=True)
-    require(len(raw) == 40, 'invalid Sony inode metadata length')
+    require(len(raw) in (40, 48), 'invalid Sony inode metadata length')
     require(struct.unpack_from('<I', raw, 24)[0] < 1_000_000_000 and
             struct.unpack_from('<I', raw, 36)[0] < 1_000_000_000,
             'invalid Sony inode timestamp')
@@ -182,13 +183,21 @@ def decode_native_inode(encoded):
 
 def read_native_attrs(path, entry, *, required=False):
     """Read synthetic metadata explicitly; it is not an on-disk xattr."""
+    unavailable = (errno.ENODATA, errno.ENOTSUP, errno.ENOSYS)
     try:
-        raw = os.getxattr(path, NATIVE_INODE, follow_symlinks=False)
+        raw = os.getxattr(path, NATIVE_INODE_V2, follow_symlinks=False)
     except OSError as exc:
-        if exc.errno not in (errno.ENODATA, errno.ENOTSUP, errno.ENOSYS):
+        if exc.errno not in unavailable:
             raise
-        require(not required, 'Sony inode metadata API unavailable; upgrade driver and mount with --profile ps5')
-        return {}
+        require(not required, 'Sony inode v2 metadata API unavailable; upgrade driver and mount with --profile ps5')
+        try:
+            raw = os.getxattr(path, NATIVE_INODE, follow_symlinks=False)
+        except OSError as legacy:
+            if legacy.errno not in unavailable:
+                raise
+            return {}
+    if required:
+        require(len(raw) == 48, 'Sony inode v2 metadata must include modrev')
     encoded = base64.b64encode(raw).decode('ascii')
     decode_native_inode(encoded)
     result = {'native_inode': encoded}
@@ -199,10 +208,14 @@ def read_native_attrs(path, entry, *, required=False):
     return result
 
 
+def native_inode_name(raw):
+    return NATIVE_INODE_V2 if len(raw) == 48 else NATIVE_INODE
+
+
 def apply_native_inode(path, entry):
     if 'native_inode' in entry:
-        os.setxattr(path, NATIVE_INODE, decode_native_inode(entry['native_inode']),
-                    follow_symlinks=False)
+        raw = decode_native_inode(entry['native_inode'])
+        os.setxattr(path, native_inode_name(raw), raw, follow_symlinks=False)
 
 
 def sony_ps5_payload(entry):
@@ -436,8 +449,14 @@ def check_resume(v, path, title, es, *, progress=None):
             [old_fields(e) for e in manifest['entries']],
             'resume inventory differs from source: ' + title)
     for old, new in zip(manifest['entries'], es):
-        require(all(k not in old or k not in new or old[k] == new[k] for k in NATIVE_FIELDS),
-                'resume native metadata differs: ' + old['path'])
+        for k in NATIVE_FIELDS:
+            if k not in old or k not in new:
+                continue
+            if k == 'native_inode':
+                a, b = decode_native_inode(old[k]), decode_native_inode(new[k])
+                require(b.startswith(a), 'resume native metadata differs: ' + old['path'])
+            else:
+                require(old[k] == new[k], 'resume native metadata differs: ' + old['path'])
     if progress:
         progress.phase(f'{title} resume source verification', sum(e.get('size', 0) for e in es))
     for e in manifest['entries']:
@@ -449,7 +468,9 @@ def check_resume(v, path, title, es, *, progress=None):
     changed = False
     for old, new in zip(manifest['entries'], es):
         for k in NATIVE_FIELDS:
-            if k in new and k not in old:
+            if k in new and (k not in old or
+                             (k == 'native_inode' and len(decode_native_inode(new[k])) >
+                              len(decode_native_inode(old[k])))):
                 old[k] = new[k]
                 changed = True
     if changed:
@@ -649,7 +670,7 @@ def validate_entry(e, title, by_path):
     if attrs is not None:
         for k, value in attrs.items():
             require(isinstance(k, str) and k and '\0' not in k, 'invalid xattr name')
-            require(k not in (NATIVE_INODE, PACKAGE_HINT) and not k.startswith(NATIVE_DIRENT),
+            require(k not in (NATIVE_INODE, NATIVE_INODE_V2, PACKAGE_HINT) and not k.startswith(NATIVE_DIRENT),
                     'synthetic metadata must not be stored as a native xattr')
             base64.b64decode(value, validate=True)
     if 'native_inode' in e:
@@ -871,7 +892,8 @@ def set_attrs(path, entry):
 
 def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=None,
             readback=False, resume=False, checkpoint=DEFAULT_INTERVAL,
-            journal_path=None, destination_identity=None, native_required=False, allocator='default'):
+            journal_path=None, destination_identity=None, native_required=False, allocator='default',
+            preserve_bgft=False):
     if progress:
         progress.log('restore: validating manifests and metadata; payload SHA-256 checked during copy')
     v = Volume(output)
@@ -887,10 +909,13 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
         fs = Volume(p / 'filesystem')
         for e in m['entries']:
             rel = e['path']
-            if e['role'] == 'transfer-evidence' or rel in TASK_ROOTS or rel.startswith('ps5/user/bgft/') or rel.startswith('user/bgft/'):
+            if not preserve_bgft and (e['role'] == 'transfer-evidence' or rel in TASK_ROOTS or
+                                      rel.startswith('ps5/user/bgft/') or rel.startswith('user/bgft/')):
                 skipped.append(rel)
                 continue
-            if e['role'] == 'parent' and not any(x['role']=='title' and x['path'].startswith(rel+'/') for x in m['entries']):
+            included_roles = ('title', 'transfer-evidence') if preserve_bgft else ('title',)
+            if e['role'] == 'parent' and not any(x['role'] in included_roles and
+                                                 x['path'].startswith(rel+'/') for x in m['entries']):
                 continue
             if e['type'] == 'directory':
                 require(rel not in files, 'path conflict: ' + rel)
@@ -906,7 +931,10 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                     require(all(k in e for k in NATIVE_FIELDS),
                             'legacy PS4 archive lacks native package metadata: ' + rel +
                             '; re-extract from the original Sony-written source into a new backup library')
-                raw = prepared_pdb(fs,e)
+                    require(len(decode_native_inode(e['native_inode'])) == 48,
+                            'PS4 package archive lacks native modrev: ' + rel +
+                            '; re-extract or verify/enrich with backup --resume from the original source')
+                raw = None if preserve_bgft else prepared_pdb(fs,e)
                 if raw is not None:
                     modified.append(rel)
                 files[rel]=(fs,e,raw)
@@ -917,23 +945,31 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     if allocator == 'sony' and any(sony_ps5_payload(e) for _,e,_ in files.values()):
         require(os.getxattr(v.root, PACKAGE_HINT, follow_symlinks=False) == b'\x00',
                 'upgrade driver: Sony PS5 package hint unavailable')
-    # Destination title paths must be absent, including stale task registrations.
-    for task_parent in TASK_ROOTS:
-        for rel in v.children(task_parent):
-            pair = v.children(rel)
-            require({p.rsplit('/',1)[1] for p in pair} == {'d0.pdb','d1.pdb'},
-                    'unknown existing BGFT task: ' + rel)
-            owners = [task_owner(PDB.parse(read_small(v,p))) for p in pair]
-            require(task_root(rel)==rel and owners[0]==owners[1] and owners[0][0] not in selected_ids,
-                    'conflicting or ambiguous destination BGFT task: ' + rel)
     journal_path = Path(journal_path) if journal_path is not None else v.root.with_name(v.root.name + '.psstorage-restore.json')
     separate(v.root, journal_path.resolve())
     binding = {'kind': 'restore', 'destination': destination_identity or identity(v.root),
                'archives': [[str(p), fingerprint(m)] for p,m in selected]}
     if allocator == 'sony':
         binding['allocator'] = allocator
+    if preserve_bgft:
+        binding['preserve_bgft'] = True
     journal = Journal(journal_path, binding, resume=resume, interval=checkpoint, inspect=True)
     owned_dirs = set(journal.data['directories'])
+    # Existing task IDs may never be overwritten. On resume, only accept
+    # the exact task paths created by this journal, even if still partial.
+    for task_parent in TASK_ROOTS:
+        for rel in v.children(task_parent):
+            pair = v.children(rel)
+            if preserve_bgft and rel in owned_dirs and rel in dirs:
+                require(task_root(rel) == rel and all(p in files and journal.record(p) is not None
+                                                     for p in pair),
+                        'unplanned content in journal-owned BGFT task: ' + rel)
+                continue
+            require({p.rsplit('/',1)[1] for p in pair} == {'d0.pdb','d1.pdb'},
+                    'unknown existing BGFT task: ' + rel)
+            owners = [task_owner(PDB.parse(read_small(v,p))) for p in pair]
+            require(task_root(rel)==rel and owners[0]==owners[1] and owners[0][0] not in selected_ids
+                    and rel not in dirs, 'conflicting or ambiguous destination BGFT task: ' + rel)
     require(owned_dirs <= dirs.keys() and journal.data['files'].keys() <= files.keys(),
             'journal paths outside restore plan')
     newdirs = {}
@@ -980,6 +1016,12 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
               'verification': 'streaming-sha256+readback' if readback else 'streaming-sha256',
               'omitted_transfer_evidence': sorted(set(skipped)),
               'detached_playgo_references': modified,
+              'preserve_bgft': preserve_bgft,
+              'restored_transfer_evidence': sorted(rel for rel,(_,e,_) in files.items()
+                                                   if e['role']=='transfer-evidence'),
+              'native_modrev_entries': sum(len(decode_native_inode(e['native_inode'])) == 48
+                                          for e in list(newdirs.values())+[e for _,e,_ in files.values()]
+                                          if 'native_inode' in e),
               'native_inode_entries': sum('native_inode' in e for e in newdirs.values())+
                                       sum('native_inode' in e for _,e,_ in files.values()),
               'native_package_dirents': sum('native_dirent' in e for _,e,_ in files.values()),
@@ -1082,13 +1124,14 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                 require(all(os.getxattr(p,k,follow_symlinks=False)==base64.b64decode(val)
                             for k,val in e['xattrs'].items()),'restored xattr mismatch: '+rel)
             if 'native_inode' in e:
-                require(os.getxattr(p,NATIVE_INODE,follow_symlinks=False)==decode_native_inode(e['native_inode']),
+                native = decode_native_inode(e['native_inode'])
+                require(os.getxattr(p,native_inode_name(native),follow_symlinks=False)==native,
                         'restored Sony inode metadata mismatch: '+rel)
             if 'native_dirent' in e:
                 require(os.getxattr(p.parent,NATIVE_DIRENT+p.name,follow_symlinks=False)==bytes([e['native_dirent']]),
                         'restored Sony dirent mismatch: '+rel)
-        # No archived transfer task is created by restore. Existing unrelated
-        # registrations remain untouched; the preflight rejects selected-title tasks.
+        # Archived transfer tasks are copied only by explicit opt-in.
+        # Existing unrelated registrations remain untouched.
         if progress:
             progress.log('restore complete; native validation required')
         journal.remove()
@@ -1139,7 +1182,7 @@ def command(args):
                            checkpoint=args.checkpoint_mib*1024**2,
                            journal_path=manager.restore_journal(flush.backing, flush.identity),
                            destination_identity=flush.identity,native_required=True,
-                           allocator=flush.allocator)
+                           allocator=flush.allocator, preserve_bgft=args.preserve_bgft)
     with managed(args.source) as (root,flush):
         if op=='list':
             return discover(root)
