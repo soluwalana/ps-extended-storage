@@ -54,6 +54,8 @@ def management(argv):
             a.add_argument('--preserve-inode-identity', action='store_true',
                            help='experimental: capture or restore exact native inode numbers and generations')
         if op == 'restore':
+            a.add_argument('--package-identity-only', action='store_true',
+                           help='preserve exact inode identity only for package files and their hardlinks; requires --preserve-inode-identity')
             a.add_argument('--allow-cross-volume-identity', action='store_true',
                            help='experimental: allow different filesystem IDs with matching geometry; requires --preserve-inode-identity')
             a.add_argument('--support-source', help='original managed PS4 source mount for exact support directory metadata; requires --preserve-inode-identity')
