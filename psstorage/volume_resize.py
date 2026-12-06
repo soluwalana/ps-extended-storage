@@ -387,12 +387,36 @@ def encrypted_write(fd,key,off,data):
     require(os.pwrite(fd,result,off)==len(result),'short encrypted metadata write')
 
 
+def validate_write_plan(writes,size):
+    """Reject an invalid metadata write plan before modifying the clone."""
+    ranges=[(CAPACITY_OFFSET,CAPACITY_OFFSET+512)]
+    for off,data in writes:
+        require(off>=0x10000 and off%512==0 and len(data)>0 and
+                len(data)%512==0 and off+len(data)<=size,
+                'invalid resize metadata write bounds or alignment')
+        ranges.append((off,off+len(data)))
+    ranges.sort()
+    require(all(a[1]<=b[0] for a,b in zip(ranges,ranges[1:])),
+            'overlapping resize metadata writes')
+
+
+def verify_resize_writes(raw,mapped,size,writes,capacity):
+    """Read back every changed metadata byte, not only primary accounting."""
+    require(raw.size==size,'resized image length mismatch')
+    require(raw.read_at(CAPACITY_OFFSET,512)==capacity,
+            'resized capacity sector readback mismatch')
+    for off,data in writes:
+        require(mapped.read_at(off,len(data))==data,
+                'resized metadata readback mismatch at '+hex(off))
+
+
 def shrink_image(path,master,size,archive,placement,modulo=False):
     vt.offline(path)
     with RawReader(path) as raw:
         desc=vt.describe(raw,master,empty=False)
         key=derive(raw,master)
         report,writes,capacity,remapped=plan_resize(raw,master,size,archive,placement,modulo)
+    validate_write_plan(writes,size)
     print('Resizing verified staging image: '+str(report),file=sys.stderr)
     with open(path,'r+b',buffering=0) as out:
         fd=out.fileno()
@@ -408,5 +432,7 @@ def shrink_image(path,master,size,archive,placement,modulo=False):
                 final['fs_id']==desc['fs_id'] and final['capacity_bytes']==report['capacity_bytes'] and
                 final['allocated_inodes']==desc['allocated_inodes'],
                 'resized image identity or capacity mismatch')
-        Layout(Decoded(raw,key),final).scan(set())
+        mapped=Decoded(raw,key)
+        verify_resize_writes(raw,mapped,size,writes,capacity)
+        Layout(mapped,final).scan(set())
     return final,remapped,report
