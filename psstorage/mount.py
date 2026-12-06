@@ -156,7 +156,7 @@ def wait_for_fuse(path, state, timeout=300):
         save(path, state)
 
 
-def cleanup(path, state):
+def cleanup(path, state, *, after_shutdown=None):
     """Release in reverse order. Retain recovery state on any error."""
     target = state['target']
     current = mounted(target)
@@ -169,6 +169,8 @@ def cleanup(path, state):
     state['mount_id'] = None
     save(path, state)
     wait_for_fuse(path, state)
+    if after_shutdown is not None:
+        after_shutdown()
     if state['mapped']:
         if os.path.exists('/dev/mapper/' + state['name']):
             run('cryptsetup', 'close', state['name'])
