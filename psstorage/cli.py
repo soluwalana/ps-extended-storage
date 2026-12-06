@@ -64,6 +64,8 @@ def management(argv):
         if op == 'restore':
             a.add_argument('--force', action='store_true',
                            help='BLOCK DEVICE ONLY: replace an incompatible drive with the original verified PS4 template; destroys existing contents')
+            a.add_argument('--yes', action='store_true',
+                           help='BLOCK DEVICE ONLY: skip final interactive replacement confirmation; requires --force')
             a.add_argument('--experiment-modulo-placement', action='store_true',
                            help='EXPERIMENTAL: wrap package CG indices modulo target CG count and relocate a verified out-of-range empty ps5 support tree; preserve archived PS4 inode identities')
             a.add_argument('--work-dir', help='host staging directory for forced block-device replacement')
