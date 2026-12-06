@@ -34,8 +34,6 @@ NATIVE_IDENTITY = 'user.psstorage.identity-v1'
 CREATE_IDENTITY = 'user.psstorage.create-identity-v1'
 INODE_FREE = 'user.psstorage.inode-free-v1.'
 ARCHIVE_NATIVE_FIELDS = (*NATIVE_FIELDS, 'native_identity')
-RESERVED_FIELD = 'user.psstorage.reserved-field-v1'
-RESERVED_CONTEXT = 'user.psstorage.reserved-context-v1'
 PS4_SUPPORT_DIRS = ('ps5', 'system_data/temp', 'system_data/temp/move',
                     'system_data/temp/move/playgo')
 ROOTS = tuple(prefix + suffix for prefix in ('', 'ps5/') for suffix in (
@@ -252,25 +250,6 @@ def decode_native_identity(encoded):
     require(ipg > 0 and fpg > 0 and fsize > 0 and iblkno > 0 and
             number > 3 and generation > 0, 'invalid native inode identity')
     return raw
-
-
-def reserved_metadata(root):
-    field = os.getxattr(root, RESERVED_FIELD, follow_symlinks=False)
-    context = os.getxattr(root, RESERVED_CONTEXT, follow_symlinks=False)
-    identity = read_identity(root)
-    require(len(field) == 32 and len(context) == 512 and len(identity) == 32,
-            'invalid reserved metadata interface')
-    return {'field': field.hex(), 'context_sha256': hashlib.sha256(context).hexdigest(),
-            'identity_prefix': identity[:24].hex()}
-
-
-def validate_reserved(record):
-    require(isinstance(record, dict) and set(record) == {'field', 'context_sha256', 'identity_prefix'},
-            'invalid reserved metadata record')
-    for key, length in [('field', 64), ('context_sha256', 64), ('identity_prefix', 48)]:
-        require(isinstance(record[key], str) and re.fullmatch('[0-9a-f]{'+str(length)+'}', record[key]),
-                'invalid reserved metadata ' + key)
-    return record
 
 
 def read_identity(path):
@@ -546,7 +525,7 @@ def stable_entry(e):
     return {k: val for k, val in e.items() if k not in ('sha256', 'atime_ns')}
 
 
-def check_resume(v, path, title, es, *, progress=None, reserved=None):
+def check_resume(v, path, title, es, *, progress=None):
     """Reuse only a complete, verified archive matching the current source."""
     manifest = verify_archive(path, expected_title=title, progress=progress)
     # Legacy archives can be enriched only after verifying their original
@@ -574,13 +553,6 @@ def check_resume(v, path, title, es, *, progress=None, reserved=None):
     if progress:
         progress.finish_phase()
     changed = False
-    if reserved is not None:
-        require(reserved_metadata(v.root) == reserved, 'source reserved metadata changed')
-        require(manifest.get('sony_reserved', reserved) == reserved,
-                'resume reserved metadata differs from source')
-        if 'sony_reserved' not in manifest:
-            manifest['sony_reserved'] = reserved
-            changed = True
     for old, new in zip(manifest['entries'], es):
         for k in ARCHIVE_NATIVE_FIELDS:
             if k in new and (k not in old or
@@ -595,7 +567,7 @@ def check_resume(v, path, title, es, *, progress=None, reserved=None):
 
 def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=None,
            checkpoint=DEFAULT_INTERVAL, source_identity=None, native_required=False,
-           preserve_inode_identity=False, preserve_reserved_field=False):
+           preserve_inode_identity=False):
     if progress:
         progress.log('backup: discovering titles and building source inventory')
     v = Volume(root)
@@ -603,7 +575,6 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
     separate(v.root, out)
     inventory = discover(v.root)
     chosen = select(inventory['titles'], titles)
-    reserved = reserved_metadata(v.root) if preserve_reserved_field else None
     plans = [(row, entries(v, [(r, 'title') for r in row['roots']] +
                            [(r, 'transfer-evidence') for r in row['transfer_tasks']],
                            native_required=native_required,
@@ -637,8 +608,6 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
             binding = {'kind': 'backup', 'source': source_identity or identity(v.root),
                        'output': str(out), 'title': title,
                        'inventory': fingerprint([stable_entry(e) for e in es])}
-            if reserved is not None:
-                binding['sony_reserved'] = reserved
             j = Journal(jp, binding, resume=resume, interval=checkpoint, inspect=True)
             journals[title] = j
     total = sum(e['size'] - journals[row['title_id']].offset(e['path'], e['size'])
@@ -657,7 +626,7 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
     require(total <= st.f_bavail * st.f_frsize, 'insufficient archive capacity')
     # One-time migration for a fully published v1 library. Never use this
     # shortcut for partial stages, new copies, or ordinary v2 resume.
-    if resume and not preserve_inode_identity and reserved is None and legacy_library(out) and len(reused) == len(plans) and all(
+    if resume and not preserve_inode_identity and legacy_library(out) and len(reused) == len(plans) and all(
             reused[row['title_id']] == out / row['title_id'] and not native_required
             for row, _ in plans):
         if progress:
@@ -669,7 +638,7 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
         if title in reused:
             if progress:
                 progress.log(f'resume: checking {title} {reused[title].name}')
-            check_resume(v, reused[title], title, es, progress=progress, reserved=reserved)
+            check_resume(v, reused[title], title, es, progress=progress)
     reports = []
     completed_bytes = 0
     for index, (row, es) in enumerate(plans, 1):
@@ -751,9 +720,6 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
         require([stable_entry(e) for e in es] == [stable_entry(e) for e in after],
                 'source inventory changed during backup')
         manifest = {**row, 'schema_version': SCHEMA, 'complete': True, 'entries': es}
-        if reserved is not None:
-            require(reserved_metadata(v.root) == reserved, 'source reserved metadata changed')
-            manifest['sony_reserved'] = reserved
         atomic_json(stage / 'manifest.json', manifest)
         verify_archive(stage, expected_title=title, progress=progress)
         if progress:
@@ -894,8 +860,6 @@ def verify_archive(path, expected_title=None, *, progress=None, hash_payload=Tru
     require(TITLE.fullmatch(title) and title == (expected_title or path.name) and
             manifest['schema_version'] == SCHEMA and manifest['complete'] is True,
             'invalid/incomplete manifest')
-    if 'sony_reserved' in manifest:
-        validate_reserved(manifest['sony_reserved'])
     fs = Volume(archive.path('filesystem'))
     by_path = {}
     for e in manifest['entries']:
@@ -1053,8 +1017,7 @@ def set_attrs(path, entry):
 def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=None,
             readback=False, resume=False, checkpoint=DEFAULT_INTERVAL,
             journal_path=None, destination_identity=None, native_required=False, allocator='default',
-            sanitize_bgft=False, preserve_inode_identity=False, support_source=None,
-            preserve_reserved_field=False):
+            sanitize_bgft=False, preserve_inode_identity=False, support_source=None):
     if progress:
         progress.log('restore: validating manifests and metadata; payload SHA-256 checked during copy')
     v = Volume(output)
@@ -1134,24 +1097,6 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
         binding['preserve_inode_identity'] = True
     if support_source is not None:
         binding['support_dirs'] = fingerprint([stable_entry(e) for e in supplemental])
-    reserved_plan = None
-    if preserve_reserved_field:
-        require(preserve_inode_identity and all(t.startswith('CUSA') for t in selected_ids),
-                'reserved replay requires PS4-only inode identity restoration')
-        before = reserved_metadata(v.root)
-        source = reserved_metadata(support.root) if support_source is not None else None
-        records = [validate_reserved(m['sony_reserved']) for _, m in selected if 'sony_reserved' in m]
-        if source is not None:
-            records.append(source)
-        else:
-            require(len(records) == len(selected), 'archive lacks reserved field; use original --support-source or backup with --preserve-reserved-field')
-        require(records and all(r == records[0] for r in records), 'conflicting source reserved metadata')
-        source = records[0]
-        require(source['identity_prefix'] == before['identity_prefix'] and
-                source['context_sha256'] == before['context_sha256'], 'reserved metadata volume or context mismatch')
-        reserved_plan = {'offset': '0x6020', 'length': 32, 'source_hex': source['field'],
-                         'destination_before_hex': before['field']}
-        binding['sony_reserved'] = source
     if sanitize_bgft:
         binding['sanitize_bgft'] = 'magicka-referenced-v1'
     journal = Journal(journal_path, binding, resume=resume, interval=checkpoint, inspect=True)
@@ -1237,8 +1182,6 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     if support_source is not None:
         report['support_directories'] = sorted(e['path'] for e in supplemental
                                                if e['path'] in PS4_SUPPORT_DIRS)
-    if reserved_plan is not None:
-        report['reserved_field'] = reserved_plan
     if dry_run:
         return {**report, 'status':'dry-run'}
     require(sync is not None, 'restore requires a filesystem flush callback')
@@ -1347,14 +1290,6 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                         'restored Sony dirent mismatch: '+rel)
         # Archived transfer tasks are preserved except opt-in Magicka referenced pairs.
         # Existing unrelated registrations remain untouched.
-        if reserved_plan is not None:
-            if progress:
-                progress.log('restore: experimental reserved field replay through FUSE')
-            require(reserved_metadata(v.root) == before, 'destination reserved metadata changed since preflight')
-            os.setxattr(v.root, RESERVED_FIELD, bytes.fromhex(source['field']), follow_symlinks=False)
-            sync()
-            require(reserved_metadata(v.root) == source, 'reserved metadata readback mismatch')
-            report['reserved_field'] = {**reserved_plan, 'verified': True}
         if progress:
             progress.log('restore complete; native validation required')
         journal.remove()
@@ -1413,8 +1348,7 @@ def command(args):
                            journal_path=manager.restore_journal(flush.backing, flush.identity),
                            destination_identity=flush.identity,native_required=True,
                            allocator=flush.allocator, sanitize_bgft=args.sanitize_bgft,
-                           preserve_inode_identity=args.preserve_inode_identity, support_source=support_root,
-                           preserve_reserved_field=args.preserve_reserved_field)
+                           preserve_inode_identity=args.preserve_inode_identity, support_source=support_root)
     with managed(args.source) as (root,flush):
         if op=='list':
             return discover(root)
@@ -1429,5 +1363,4 @@ def command(args):
             return backup(root,args.output,args.titles,dry_run=args.dry_run,
                           resume=args.resume,progress=progress,
                           checkpoint=args.checkpoint_mib*1024**2,source_identity=flush.identity,
-                          native_required=True, preserve_inode_identity=args.preserve_inode_identity,
-                          preserve_reserved_field=args.preserve_reserved_field)
+                          native_required=True, preserve_inode_identity=args.preserve_inode_identity)
