@@ -62,6 +62,20 @@ class TitleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'lacks native identity'):
                 identity_preflight(Volume(self.dst), {'test': {'path': 'test'}}, {})
 
+    def test_package_identity_scope_includes_hardlink_aliases_only(self):
+        from psstorage.titles import package_identity_paths
+        entries = [
+            {'type': 'file', 'path': 'app.pkg'},
+            {'type': 'file', 'path': 'patch.pkg'},
+            {'type': 'file', 'path': 'alias.bin', 'hardlink_to': 'app.pkg'},
+            {'type': 'file', 'path': 'app.pfs'},
+            {'type': 'file', 'path': 'd0.pdb'},
+            {'type': 'file', 'path': 'app.json'},
+        ]
+        files = {e['path']: (None, e, None) for e in entries}
+        self.assertEqual(package_identity_paths(files),
+                         {'app.pkg', 'patch.pkg', 'alias.bin', 'app.pfs'})
+
     def test_cross_volume_identity_rebind_retains_geometry_and_inode(self):
         import base64
         import struct
