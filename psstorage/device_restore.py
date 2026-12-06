@@ -153,7 +153,8 @@ def deploy(image, requested, binding):
 
 def restore_device(args):
     from .titles import archives, command as title_command
-    from .volume_resize import target_geometry, placement_for_target, plan_resize
+    from .volume_resize import (target_geometry, placement_for_target, plan_resize,
+                                RetainedInodesOutsideTarget)
     # Direct restore chooses identity and placement from authoritative archives.
     # Existing experimental manual overrides remain available on managed mounts.
     require(not any(getattr(args,k,None) for k in
@@ -211,6 +212,7 @@ def restore_device(args):
         report=dict(target=target,bytes=initial[2],action=action,actual=actual,
                     invalid_format=invalid,expected_header_sha256=expected['header_sha256'] if expected else None,
                     titles=[m['title_id'] for _,m in selected])
+        support_relocation=None
         if action=='replace' and initial[2]<expected['geometry']['size_bytes']:
             newg,frags=target_geometry(expected['geometry'],initial[2])
             candidate,moves=placement_for_target(placement,newg,frags,modulo)
@@ -218,13 +220,31 @@ def restore_device(args):
             # Full retained-ownership and proposed-placement audit, read-only.
             template_image,_=vt.load_template(template)
             vt.verify(template,master)
-            with RawReader(template_image) as template_raw:
-                resize_report,_,_,_=plan_resize(template_raw,master,initial[2],archive,placement,modulo)
+            try:
+                with RawReader(template_image) as template_raw:
+                    resize_report,_,_,_=plan_resize(template_raw,master,initial[2],archive,placement,modulo)
+            except RetainedInodesOutsideTarget as exc:
+                if not modulo:
+                    raise
+                from .support_relocation import inspect_template, inode_number
+                support_relocation=inspect_template(template_image,archive,newg,exc.inodes,args.fuse_bin)
+                resize_report=dict(source_bytes=expected['geometry']['size_bytes'],
+                                   target_bytes=initial[2],
+                                   source_cg_count=expected['geometry']['ncg'],
+                                   target_cg_count=newg['ncg'],
+                                   final_cg_fragments=frags-(newg['ncg']-1)*newg['fpg'],
+                                   remapped_extents=moves,
+                                   support_relocation=[dict(path=p,old_inode=inode_number(v))
+                                                       for p,v in sorted(support_relocation.items())],
+                                   validation='conditional: full truncation and extent audit after staging cleanup')
             report['resize']=resize_report
         elif ps4 and action=='in-place':
             report['remapped_extents']=moves
         if args.dry_run:
-            return dict(report,status='dry-run',validation='identity and bounds checked; resize ownership checked where applicable; allocation conflicts checked during restore')
+            validation=('support tree and archive bounds checked; full shrink audit deferred until staging cleanup'
+                        if support_relocation else
+                        'identity and bounds checked; resize ownership checked where applicable; allocation conflicts checked during restore')
+            return dict(report,status='dry-run',validation=validation)
         mp=Path(tempfile.mkdtemp(prefix='psstorage-device-mount-'))
         try:
             if action=='replace':
@@ -237,11 +257,16 @@ def restore_device(args):
                 try:
                     restored=vt.restore_image(template,args.source,image,mp,archive['title_id'],
                                               placement,ps5,args.fuse_bin,master,
-                                              target_size=initial[2],experiment_modulo=modulo)
+                                              target_size=initial[2],experiment_modulo=modulo,
+                                              support_relocation=support_relocation)
                     digest=deploy(image,requested,initial)
                     with RawReader(target) as reader:
                         final=vt.describe(reader,master,empty=False)
                     require(final==restored['volume'],'deployed volume metadata differs from staged image')
+                    if restored.get('resize') is not None:
+                        report['resize']=restored['resize']
+                    if restored.get('support_relocation'):
+                        report['support_relocation']=restored['support_relocation']
                     image.unlink()
                     stage.rmdir()
                     return dict(report,status='restored-device',volume=final,
