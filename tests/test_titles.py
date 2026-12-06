@@ -42,6 +42,26 @@ class TitleTests(unittest.TestCase):
         p.parent.mkdir(parents=True,exist_ok=True)
         p.write_bytes(raw)
 
+    def test_native_identity_preflight(self):
+        import base64
+        import struct
+        from psstorage.bgft import Volume
+        from psstorage.titles import identity_preflight, INODE_FREE, NATIVE_IDENTITY
+        root = struct.pack('<8I', 1, 2, 26624, 425984, 8192, 16, 2, 1)
+        raw = root[:24] + struct.pack('<II', 123, 456)
+        entry = {'path': 'test', 'native_identity': base64.b64encode(raw).decode()}
+        with patch('psstorage.titles.os.getxattr', side_effect=lambda p, name, **kw:
+                   root if name == NATIVE_IDENTITY else b'\x01') as get:
+            identity_preflight(Volume(self.dst), {'test': entry}, {})
+            get.assert_any_call(self.dst, INODE_FREE + '123', follow_symlinks=False)
+        with patch('psstorage.titles.os.getxattr', side_effect=lambda p, name, **kw:
+                   root if name == NATIVE_IDENTITY else b'\x00'):
+            with self.assertRaisesRegex(ValueError, 'already allocated'):
+                identity_preflight(Volume(self.dst), {'test': entry}, {})
+        with patch('psstorage.titles.os.getxattr', return_value=root):
+            with self.assertRaisesRegex(ValueError, 'lacks native identity'):
+                identity_preflight(Volume(self.dst), {'test': {'path': 'test'}}, {})
+
     def test_discovery(self):
         rows=discover(self.src)['titles']
         self.assertEqual([r['title_id'] for r in rows],[MAG,PS5])
