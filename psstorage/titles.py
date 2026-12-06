@@ -697,7 +697,9 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
             progress.log(f'{title}: rechecking source inventory and writing manifest')
         # Directory enumeration detects added/removed files during copying.
         after = entries(v, [(r, 'title') for r in row['roots']] +
-                        [(r, 'transfer-evidence') for r in row['transfer_tasks']])
+                        [(r, 'transfer-evidence') for r in row['transfer_tasks']],
+                        native_required=native_required,
+                        preserve_inode_identity=preserve_inode_identity)
         require([stable_entry(e) for e in es] == [stable_entry(e) for e in after],
                 'source inventory changed during backup')
         manifest = {**row, 'schema_version': SCHEMA, 'complete': True, 'entries': es}
