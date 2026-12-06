@@ -23,6 +23,44 @@ class CleanupTests(unittest.TestCase):
             call('cryptsetup','close','psstorage-test'), call('losetup','--detach','/dev/loop7')])
         self.assertFalse(self.path.exists())
 
+    def test_clean_shutdown_waits_before_mapper_close(self):
+        self.state.update(fuse_pid=42, fuse_start='123', shutdown_required=True)
+        marker = mount.shutdown_status_path(self.path, self.state)
+        marker.write_bytes(b'clean\n')
+        with patch.object(mount, 'mounted', side_effect=[{'id':'99'}, None]), \
+             patch.object(mount, 'process_start', side_effect=['123', None]) as proc, \
+             patch.object(mount.time, 'sleep'), \
+             patch.object(mount, 'run') as run, \
+             patch.object(mount.os.path, 'exists', return_value=True), \
+             patch.object(mount, 'loop_info', return_value={'back-file':'/image'}):
+            def check(*args):
+                if args[0] == 'cryptsetup':
+                    self.assertEqual(proc.call_count, 2)
+                    self.assertTrue(self.state['shutdown_confirmed'])
+            run.side_effect = check
+            mount.cleanup(self.path, self.state)
+        self.assertFalse(marker.exists())
+
+    def test_missing_ack_retains_mapper_and_record(self):
+        self.state.update(fuse_pid=42, fuse_start='123', shutdown_required=True)
+        with patch.object(mount, 'mounted', return_value=None), \
+             patch.object(mount, 'process_start', return_value=None), \
+             patch.object(mount, 'run') as run:
+            with self.assertRaisesRegex(RuntimeError, 'without clean shutdown'):
+                mount.cleanup(self.path, self.state)
+            run.assert_not_called()
+        self.assertTrue(self.path.exists())
+        self.assertTrue(self.state['mapped'])
+
+    def test_shutdown_timeout_retains_mapper_and_record(self):
+        self.state.update(fuse_pid=42, fuse_start='123', shutdown_required=True)
+        with patch.object(mount, 'process_start', return_value='123'), \
+             patch.object(mount.time, 'monotonic', side_effect=[0, 301]):
+            with self.assertRaisesRegex(RuntimeError, 'has not exited'):
+                mount.wait_for_fuse(self.path, self.state)
+        self.assertTrue(self.path.exists())
+        self.assertTrue(self.state['mapped'])
+
     def test_foreign_mount(self):
         with patch.object(mount, 'mounted', return_value={'id':'100'}), \
              patch.object(mount, 'run') as run:
@@ -67,6 +105,7 @@ class LifecycleTests(unittest.TestCase):
                 reader.__enter__.return_value.read_at.return_value = MAGIC.to_bytes(4, 'little')
                 child = MagicMock()
                 child.poll.return_value = None
+                child.pid = 12345
                 commands = []
                 def run(*args, data=None):
                     commands.append((args, data))
@@ -87,6 +126,7 @@ class LifecycleTests(unittest.TestCase):
                         'inspect': {'return_value':{}},
                         'mounted': {'side_effect':[None,None] if fail else [None,info]},
                         'run': {'side_effect':run},
+                        'process_start': {'return_value':'123456'},
                         'loop_info': {'return_value':{'back-file':str(source)}},
                     }.items():
                         stack.enter_context(patch.object(mount, name, **kw))
@@ -103,6 +143,9 @@ class LifecycleTests(unittest.TestCase):
                         self.assertEqual(state['mount_id'], '99')
                         self.assertEqual(len(list(state_dir.glob('*.json'))), 1)
                         self.assertEqual(state['read_write'], rw)
+                        self.assertEqual(state['fuse_pid'], 12345)
+                        self.assertEqual(state['shutdown_required'], rw)
+                        self.assertEqual('--shutdown-status' in popen.call_args.args[0], rw)
                         loop_cmd = next(args for args, _ in commands if '--find' in args)
                         crypt_cmd, key = next((args, data) for args, data in commands if args[:2] == ('cryptsetup', 'open'))
                         self.assertEqual('--read-only' in loop_cmd, not rw)

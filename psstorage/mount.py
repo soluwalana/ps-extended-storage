@@ -12,6 +12,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import time
 import uuid
 from .block import RawReader
@@ -114,6 +115,47 @@ def loop_info(loop):
     return next((x for x in result['loopdevices'] if x['name'] == loop), None)
 
 
+def process_start(pid):
+    """Linux process start identity; None if exited or zombie."""
+    try:
+        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+    except FileNotFoundError:
+        return None
+    if fields[0] in ('Z', 'X', 'x'):
+        return None
+    return fields[19]
+
+
+def shutdown_status_path(path, state):
+    return path.with_name(state['name'] + '.shutdown')
+
+
+def wait_for_fuse(path, state, timeout=300):
+    """Wait for the original driver to exit, then verify its clean ack."""
+    pid, start = state.get('fuse_pid'), state.get('fuse_start')
+    if pid is not None and start is not None:
+        deadline = time.monotonic() + timeout
+        announced = False
+        while process_start(pid) == start:
+            if not announced:
+                print('Waiting for FUSE final synchronization and shutdown...', file=sys.stderr)
+                announced = True
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'FUSE process {pid} has not exited; retry unmount after shutdown')
+            time.sleep(0.25)
+    if state.get('shutdown_required') and not state.get('shutdown_confirmed'):
+        marker = shutdown_status_path(path, state)
+        try:
+            clean = marker.read_bytes() == b'clean\n'
+        except FileNotFoundError:
+            clean = False
+        if not clean:
+            raise RuntimeError('FUSE exited without clean shutdown acknowledgement; '
+                               f'mapping and recovery record retained; inspect {path.with_suffix(".log")}')
+        state['shutdown_confirmed'] = True
+        save(path, state)
+
+
 def cleanup(path, state):
     """Release in reverse order. Retain recovery state on any error."""
     target = state['target']
@@ -126,6 +168,7 @@ def cleanup(path, state):
             raise RuntimeError(f'{target} is still mounted')
     state['mount_id'] = None
     save(path, state)
+    wait_for_fuse(path, state)
     if state['mapped']:
         if os.path.exists('/dev/mapper/' + state['name']):
             run('cryptsetup', 'close', state['name'])
@@ -141,6 +184,7 @@ def cleanup(path, state):
         save(path, state)
     path.unlink()
     path.with_suffix('.log').unlink(missing_ok=True)
+    shutdown_status_path(path, state).unlink(missing_ok=True)
 
 
 def check_block_write(source):
@@ -271,9 +315,14 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
                 with log.open('ab') as output:
                     child = subprocess.Popen([fuse, *(['--profile', profile] if profile else []),
                                               *(['--allocator', allocator] if allocator != 'default' else []),
+                                              *(['--shutdown-status', str(shutdown_status_path(path, state))]
+                                                if read_write else []),
                                               '-f', '-o', opts, mapper, target],
                                              stdin=subprocess.DEVNULL, stdout=output,
                                              stderr=output, start_new_session=True)
+                state['fuse_pid'] = child.pid
+                state['fuse_start'] = process_start(child.pid)
+                save(path, state)
                 deadline = time.monotonic() + mount_timeout
                 while time.monotonic() < deadline:
                     current = mounted(target)
@@ -281,6 +330,7 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
                         if current['source'] != 'fusefs' or current['type'] != 'fuse.ufs':
                             raise RuntimeError('unexpected filesystem at mountpoint')
                         state['mount_id'] = current['id']
+                        state['shutdown_required'] = read_write
                         save(path, state)
                         if mode not in current['options']:
                             raise RuntimeError(f'FUSE mount did not use requested {mode} mode')
@@ -293,6 +343,13 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
                     raise RuntimeError(f'timed out waiting for FUSE mount after {mount_timeout:g}s; '
                                        'last driver log:\n' + log.read_text(errors='replace')[-8192:])
             except BaseException:
+                current = mounted(target)
+                if current and current['source'] == 'fusefs' and current['type'] == 'fuse.ufs':
+                    # Let cleanup request a normal unmount and wait for DESTROY.
+                    state['mount_id'] = current['id']
+                    state['shutdown_required'] = read_write
+                    save(path, state)
+                    raise
                 if child is not None and child.poll() is None:
                     child.terminate()
                     try:
@@ -303,6 +360,7 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
                 current = mounted(target)
                 if current and current['source'] == 'fusefs' and current['type'] == 'fuse.ufs':
                     state['mount_id'] = current['id']
+                    state['shutdown_required'] = read_write
                     save(path, state)
                 raise
         except BaseException as original:
