@@ -30,7 +30,13 @@ def management(argv):
     a.add_argument('--rw', '--read-write', dest='read_write', action='store_true',
                    help='EXPERIMENTAL: permit writes to an image or offline PS5 block device')
     a.add_argument('--allow-other', action='store_true', help='allow other users subject to original permissions')
-    sub.add_parser('status', help='list managed mounts')
+    a = sub.add_parser('open', aliases=['unlock'], help='open a decrypted block mapping without FUSE')
+    a.add_argument('source')
+    a.add_argument('--rw', '--read-write', dest='read_write', action='store_true',
+                   help='EXPERIMENTAL: permit raw writes to offline backing storage')
+    a = sub.add_parser('close', aliases=['lock'], help='close a standalone mapping by its original source')
+    a.add_argument('source')
+    sub.add_parser('status', help='list managed mounts and standalone mappings')
     a = sub.add_parser('umount', aliases=['unmount'], help='release managed mount and backing devices')
     a.add_argument('target')
     a = sub.add_parser('bgft-cleanup', help='inspect or finalize completed title transfer tasks')
@@ -76,6 +82,14 @@ def management(argv):
         if args.command == 'info':
             with RawReader(args.source) as r:
                 result = inspect(r, derive(r, read_master()))
+        elif args.command in ('open', 'unlock'):
+            if args.read_write:
+                print('WARNING: raw metadata writes can corrupt backing storage; keep a verified backup.',
+                      file=sys.stderr)
+            result = manager.open_mapping(args.source, read_write=args.read_write)
+        elif args.command in ('close', 'lock'):
+            manager.close_mapping(args.source)
+            result = {'closed': args.source}
         elif args.command == 'mount':
             if args.read_write:
                 print('WARNING: experimental UFS writes can corrupt the backing storage; keep a verified backup.',
@@ -107,10 +121,10 @@ def management(argv):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore'):
+    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'open', 'unlock', 'close', 'lock', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore'):
         return management(sys.argv[1:])
     if len(sys.argv) == 1 or sys.argv[1] in ('-h', '--help'):
-        print('Management: psstorage {info,mount,status,umount,bgft-cleanup,list,backup,verify,restore} --help')
+        print('Management: psstorage {info,mount,status,umount,open,close,bgft-cleanup,list,backup,verify,restore} --help')
         print('Diagnostics: psstorage SOURCE {probe,sample} --help')
         if len(sys.argv) == 1:
             return
