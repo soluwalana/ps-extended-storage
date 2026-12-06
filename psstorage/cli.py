@@ -61,7 +61,7 @@ def management(argv):
                            help='experimental: capture or restore exact native inode numbers and generations')
         if op == 'restore':
             a.add_argument('--exact-placement', metavar='PLAN',
-                           help='experimental: replay native PS4 data and indirect block addresses from JSON; requires full inode preservation and --readback')
+                           help='experimental: replay native PS4 data and indirect block addresses from JSON; requires inode preservation and --readback; cross-volume requires package-only identity')
             a.add_argument('--package-identity-only', action='store_true',
                            help='preserve exact inode identity only for package files and their hardlinks; requires --preserve-inode-identity')
             a.add_argument('--allow-cross-volume-identity', action='store_true',

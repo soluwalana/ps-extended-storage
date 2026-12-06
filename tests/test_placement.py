@@ -1,7 +1,7 @@
 import base64
 import struct
 import unittest
-from psstorage.placement import pack_entry
+from psstorage.placement import pack_entry, rebind_wire
 
 class PlacementTests(unittest.TestCase):
     def test_dense_double_indirect(self):
@@ -19,3 +19,18 @@ class PlacementTests(unittest.TestCase):
         bad = {**plan,'tables':plan['tables'][:-1]}
         with self.assertRaisesRegex(ValueError,'incomplete indirect'):
             pack_entry(bad,entry,512,8)
+
+    def test_cross_volume_rebind_changes_only_filesystem_id(self):
+        original = struct.pack('<8I', 1, 2, 26624, 425984, 8192, 32, 745485, 14352)
+        dest = struct.pack('<8I', 3, 4, 26624, 425984, 8192, 32, 2, 1)
+        wire = original + struct.pack('<QII', 65536*12, 1, 0) + struct.pack('<QQ', 16384, 12)
+        expected = dest[:8] + original[8:]
+        rebound = rebind_wire(wire, dest, expected)
+        self.assertEqual(rebound[:32], expected)
+        self.assertEqual(rebound[8:], wire[8:])
+        self.assertEqual(wire[:32], original)
+        incompatible = dest[:8] + struct.pack('<I', 13312) + dest[12:]
+        with self.assertRaisesRegex(ValueError, 'geometry differs'):
+            rebind_wire(wire, incompatible, expected)
+        with self.assertRaisesRegex(ValueError, 'identity differs'):
+            rebind_wire(wire, dest, dest)

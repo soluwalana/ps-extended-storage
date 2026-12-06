@@ -62,8 +62,14 @@ claiming the specified blocks through ordinary allocation accounting. It
 zero-initializes the entire package before publishing its exact map, then
 restore writes and verifies the payload normally. Expect additional I/O.
 The first version is limited to dense, full-block PS4 packages with at most
-double indirect addressing and 1,048,576 data blocks; resume and cross-volume
-identity overrides are rejected. A conflicting address fails instead of
+double indirect addressing and 1,048,576 data blocks; resume is rejected.
+An experimental cross-volume replay is allowed only with
+`--package-identity-only --allow-cross-volume-identity` and matching inode
+geometry. The original plan is validated against the unmodified source archive,
+then only the filesystem ID in the destination-bound request is rebound.
+Native package inode number, generation, data and indirect-table addresses
+remain unchanged; directory and nonpackage inode identities are not preserved.
+The destination filesystem ID itself is not modified. A conflicting address fails instead of
 falling back. Use a fresh disposable baseline after any incomplete attempt.
 Capture the restored device independently to verify the physical map before
 console attachment. No placement plan is used without the explicit flag.

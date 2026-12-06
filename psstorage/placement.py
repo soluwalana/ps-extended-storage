@@ -64,6 +64,16 @@ def pack_entry(plan, entry, bs, fs):
     return bytes(wire)
 
 
+def rebind_wire(wire, destination, expected_identity):
+    """Rebind only the volume ID in a previously validated native plan."""
+    require(len(wire) >= 48 and len(destination) == 32 and len(expected_identity) == 32,
+            'invalid placement identity')
+    require(wire[8:24] == destination[8:24], 'placement geometry differs from destination')
+    rebound = destination[:8] + wire[8:]
+    require(rebound[:32] == expected_identity, 'placement identity differs from rebound package')
+    return rebound
+
+
 def load_plan(path, files, selected_ids):
     plan = json.loads(Path(path).read_text())
     require(plan['schema'] == 1 and plan['title'] in selected_ids and plan['title'].startswith('CUSA'),

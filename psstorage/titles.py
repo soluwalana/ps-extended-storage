@@ -1062,8 +1062,10 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
             sanitize_bgft=False, preserve_inode_identity=False, support_source=None,
             allow_cross_volume_identity=False, package_identity_only=False, exact_placement=None):
     if exact_placement is not None:
-        require(preserve_inode_identity and not package_identity_only and not allow_cross_volume_identity,
-                '--exact-placement requires full original-volume inode identity preservation')
+        require(preserve_inode_identity,
+                '--exact-placement requires --preserve-inode-identity')
+        require(not allow_cross_volume_identity or package_identity_only,
+                'cross-volume exact placement requires --package-identity-only')
         require(allocator == 'sony' and readback and not resume,
                 '--exact-placement requires Sony allocator and --readback; resume is unsupported')
     require(not package_identity_only or preserve_inode_identity,
@@ -1155,6 +1157,13 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                 for rel, e in dirs.items()}
         files = {rel: (fs, rebind_identity(e, destination) if rel in exact_files else e, raw)
                  for rel, (fs, e, raw) in files.items()}
+        if placement_wires:
+            from .placement import rebind_wire
+            placement_wires = {
+                rel: rebind_wire(wire, destination,
+                                 decode_native_identity(files[rel][1]['native_identity']))
+                for rel, wire in placement_wires.items()
+            }
         if progress:
             progress.log('restore: cross-volume identity override; retaining geometry, inode and generation')
     if native_required and any('native_inode' in e for e in
