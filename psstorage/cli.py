@@ -35,6 +35,11 @@ def management(argv):
     a.add_argument('--apply', action='store_true', help='write changes to disposable image')
     a.add_argument('--destination-verified', action='store_true', help='confirm destination was independently verified and flushed')
     a.add_argument('--evidence-dir', help='new host directory for original PDB evidence')
+    a = sub.add_parser('import-inode-metadata', help='enrich legacy package manifests from native capture evidence')
+    a.add_argument('--source', required=True, help='native package metadata JSON')
+    a.add_argument('--output', required=True, help='existing archive library')
+    a.add_argument('titles', nargs='*')
+    a.add_argument('--dry-run', action='store_true')
     for op in ('list', 'backup', 'verify', 'restore'):
         a = sub.add_parser(op, help=op + ' title archives')
         a.add_argument('--source', required=True)
@@ -66,7 +71,7 @@ def management(argv):
             result = manager.mount(args.source, args.target, args.fuse_bin, args.allow_other,
                                    read_write=args.read_write, **({'profile': args.profile} if args.profile else {}),
                                    **({'mount_timeout': args.mount_timeout} if args.mount_timeout is not None else {}))
-        elif args.command in ('list', 'backup', 'verify', 'restore'):
+        elif args.command in ('list', 'backup', 'verify', 'restore', 'import-inode-metadata'):
             from .titles import command
             result = command(args)
         elif args.command == 'bgft-cleanup':
@@ -87,10 +92,10 @@ def management(argv):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore'):
+    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore', 'import-inode-metadata'):
         return management(sys.argv[1:])
     if len(sys.argv) == 1 or sys.argv[1] in ('-h', '--help'):
-        print('Management: psstorage {info,mount,status,umount,bgft-cleanup,list,backup,verify,restore} --help')
+        print('Management: psstorage {info,mount,status,umount,bgft-cleanup,list,backup,verify,restore,import-inode-metadata} --help')
         print('Diagnostics: psstorage SOURCE {probe,sample} --help')
         if len(sys.argv) == 1:
             return

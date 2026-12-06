@@ -96,7 +96,7 @@ class Journal:
         return rec['offset']
 
     def copy(self, source, dest, key, size, expected=None, raw=None, *,
-             progress=None, sync=None, chunk=CHUNK):
+             progress=None, sync=None, chunk=CHUNK, prepare=None):
         """Resume at the last durable offset; never serialize hashlib internals."""
         dest = Path(dest)
         rec = self.record(key)
@@ -166,6 +166,10 @@ class Journal:
                 if st.st_size != offset:
                     out.truncate(offset)
                 out.seek(offset)
+                # Select the native allocation class before the first payload
+                # write. Existing durable prefixes are never relocated.
+                if prepare is not None:
+                    prepare(dest)
                 pos = offset
                 def checkpoint(complete):
                     out.flush()

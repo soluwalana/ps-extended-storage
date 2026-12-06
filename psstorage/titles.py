@@ -4,6 +4,8 @@ All mutating commands require exclusive access to offline storage.
 The CLI holds the mount manager lock for the duration of the operation.
 """
 import base64
+import errno
+import struct
 from contextlib import contextmanager
 import hashlib
 import json
@@ -23,6 +25,9 @@ from .bgft import (Volume, PDB, TITLE, CONTENT, TASK_ID, TASK, TASK_REF,
 CHUNK = 16 * 1024 * 1024
 SCHEMA = 1
 LIBRARY_SCHEMA = 2
+NATIVE_INODE = 'user.psstorage.inode-v1'
+NATIVE_DIRENT = 'user.psstorage.dirent-v1.'
+NATIVE_FIELDS = ('native_inode', 'native_dirent')
 ROOTS = tuple(prefix + suffix for prefix in ('', 'ps5/') for suffix in (
     'user/app', 'user/patch', 'user/addcont', 'user/addcont_nest',
     'user/appmeta', 'system_data/playgo', 'system_data/priv/appmeta',
@@ -161,7 +166,51 @@ def discover(root):
     return {'titles': [titles[k] for k in sorted(titles)], 'warnings': sorted(set(warnings))}
 
 
-def entries(v, roots):
+def package_entry(e):
+    return e['type'] == 'file' and e['path'].lower().endswith(('.pkg', '.pfs'))
+
+
+def decode_native_inode(encoded):
+    raw = base64.b64decode(encoded, validate=True)
+    require(len(raw) == 40, 'invalid Sony inode metadata length')
+    require(struct.unpack_from('<I', raw, 24)[0] < 1_000_000_000 and
+            struct.unpack_from('<I', raw, 36)[0] < 1_000_000_000,
+            'invalid Sony inode timestamp')
+    return raw
+
+
+def read_native_attrs(path, entry, *, required=False):
+    """Read synthetic metadata explicitly; it is not an on-disk xattr."""
+    try:
+        raw = os.getxattr(path, NATIVE_INODE, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno not in (errno.ENODATA, errno.ENOTSUP, errno.ENOSYS):
+            raise
+        require(not required, 'Sony inode metadata API unavailable; upgrade driver and mount with --profile ps5')
+        return {}
+    encoded = base64.b64encode(raw).decode('ascii')
+    decode_native_inode(encoded)
+    result = {'native_inode': encoded}
+    if package_entry(entry):
+        dtype = os.getxattr(path.parent, NATIVE_DIRENT + path.name, follow_symlinks=False)
+        require(dtype in (b'\x08', b'\x88'), 'unsupported Sony package dirent type: ' + entry['path'])
+        result['native_dirent'] = dtype[0]
+    return result
+
+
+def apply_native_inode(path, entry):
+    if 'native_inode' in entry:
+        os.setxattr(path, NATIVE_INODE, decode_native_inode(entry['native_inode']),
+                    follow_symlinks=False)
+
+
+def apply_native_dirent(path, entry):
+    if 'native_dirent' in entry:
+        os.setxattr(path.parent, NATIVE_DIRENT + path.name,
+                    bytes([entry['native_dirent']]), follow_symlinks=False)
+
+
+def entries(v, roots, *, native_required=False):
     result = {}
     hardlinks = {}
     def walk(rel, role):
@@ -188,6 +237,7 @@ def entries(v, roots):
                 if group:
                     entry['hardlink_to'] = group[0]
                 group.append(rel)
+        entry.update(read_native_attrs(p, entry, required=native_required))
         require(rel not in result, 'duplicate inventory path: ' + rel)
         result[rel] = entry
         if typ == 'directory' and role != 'parent':
@@ -221,13 +271,13 @@ def hash_file(path, *, progress=None, label=None, action='hash'):
 
 
 def copy_file(source, dest, expected=None, raw=None, *, progress=None, label=None,
-              readback=True, journal=None, size=None, sync=None):
+              readback=True, journal=None, size=None, sync=None, prepare=None):
     """Hash and fsync a copy, optionally verifying destination bytes by readback."""
     if journal is not None:
         require(not readback and label is not None and size is not None,
                 'checkpoint copy requires explicit size and key')
         return journal.copy(source, dest, label, size, expected, raw,
-                            progress=progress, sync=sync, chunk=CHUNK)
+                            progress=progress, sync=sync, chunk=CHUNK, prepare=prepare)
     h = hashlib.sha256()
     with dest.open('xb') as out:
         if raw is not None:
@@ -365,9 +415,16 @@ def stable_entry(e):
 def check_resume(v, path, title, es, *, progress=None):
     """Reuse only a complete, verified archive matching the current source."""
     manifest = verify_archive(path, expected_title=title, progress=progress)
-    require([stable_entry(e) for e in es] ==
-            [stable_entry(e) for e in manifest['entries']],
+    # Legacy archives can be enriched only after verifying their original
+    # inventory and full source hashes. Never overwrite existing native evidence.
+    def old_fields(entry):
+        return {k:v for k,v in stable_entry(entry).items() if k not in NATIVE_FIELDS}
+    require([old_fields(e) for e in es] ==
+            [old_fields(e) for e in manifest['entries']],
             'resume inventory differs from source: ' + title)
+    for old, new in zip(manifest['entries'], es):
+        require(all(k not in old or k not in new or old[k] == new[k] for k in NATIVE_FIELDS),
+                'resume native metadata differs: ' + old['path'])
     if progress:
         progress.phase(f'{title} resume source verification', sum(e.get('size', 0) for e in es))
     for e in manifest['entries']:
@@ -376,11 +433,19 @@ def check_resume(v, path, title, es, *, progress=None):
                     'resume source hash differs: ' + e['path'])
     if progress:
         progress.finish_phase()
+    changed = False
+    for old, new in zip(manifest['entries'], es):
+        for k in NATIVE_FIELDS:
+            if k in new and k not in old:
+                old[k] = new[k]
+                changed = True
+    if changed:
+        atomic_json(path / 'manifest.json', manifest)
     return manifest
 
 
 def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=None,
-           checkpoint=DEFAULT_INTERVAL, source_identity=None):
+           checkpoint=DEFAULT_INTERVAL, source_identity=None, native_required=False):
     if progress:
         progress.log('backup: discovering titles and building source inventory')
     v = Volume(root)
@@ -389,7 +454,8 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
     inventory = discover(v.root)
     chosen = select(inventory['titles'], titles)
     plans = [(row, entries(v, [(r, 'title') for r in row['roots']] +
-                           [(r, 'transfer-evidence') for r in row['transfer_tasks']]))
+                           [(r, 'transfer-evidence') for r in row['transfer_tasks']],
+                           native_required=native_required))
              for row in chosen]
     reused = {}
     journals = {}
@@ -438,7 +504,8 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
     # One-time migration for a fully published v1 library. Never use this
     # shortcut for partial stages, new copies, or ordinary v2 resume.
     if resume and legacy_library(out) and len(reused) == len(plans) and all(
-            reused[row['title_id']] == out / row['title_id'] for row, _ in plans):
+            reused[row['title_id']] == out / row['title_id'] and not native_required
+            for row, _ in plans):
         if progress:
             progress.log('resume: upgrading library index only; no payload rehash')
         return {**migrate_library(out, plans), 'warnings': inventory['warnings']}
@@ -569,7 +636,18 @@ def validate_entry(e, title, by_path):
     if attrs is not None:
         for k, value in attrs.items():
             require(isinstance(k, str) and k and '\0' not in k, 'invalid xattr name')
+            require(k != NATIVE_INODE and not k.startswith(NATIVE_DIRENT),
+                    'synthetic metadata must not be stored as a native xattr')
             base64.b64decode(value, validate=True)
+    if 'native_inode' in e:
+        native = decode_native_inode(e['native_inode'])
+    else:
+        native = None
+    if 'native_dirent' in e:
+        require(native is not None and package_entry(e) and type(e['native_dirent']) is int and
+                e['native_dirent'] in (8, 136), 'invalid Sony package dirent metadata')
+        require(e['native_dirent'] != 136 or struct.unpack_from('<I', native)[0] & 0x60000000 == 0x60000000,
+                'Sony package dirent requires matching inode flags')
     if e['role'] == 'title':
         require(rel_owner(rel) == title, 'foreign title path: ' + rel)
     elif e['role'] == 'transfer-evidence':
@@ -591,7 +669,7 @@ def validate_entry(e, title, by_path):
             target = by_path.get(e['hardlink_to'], {})
             require(target.get('type') == 'file' and target.get('role') == e['role'] and
                     'hardlink_to' not in target and all(target.get(k) == e.get(k) for k in
-                    ('sha256', 'size', 'mode', 'uid', 'gid', 'mtime_ns', 'xattrs')),
+                    ('sha256', 'size', 'mode', 'uid', 'gid', 'mtime_ns', 'xattrs', 'native_inode')),
                     'invalid hardlink relation')
     by_path[rel] = e
 
@@ -780,7 +858,7 @@ def set_attrs(path, entry):
 
 def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=None,
             readback=False, resume=False, checkpoint=DEFAULT_INTERVAL,
-            journal_path=None, destination_identity=None):
+            journal_path=None, destination_identity=None, native_required=False):
     if progress:
         progress.log('restore: validating manifests and metadata; payload SHA-256 checked during copy')
     v = Volume(output)
@@ -811,6 +889,10 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                     dirs[rel]=e
             else:
                 require(rel not in dirs and rel not in files, 'shared file conflict: ' + rel)
+                if native_required and m['title_id'].startswith('CUSA') and package_entry(e):
+                    require(all(k in e for k in NATIVE_FIELDS),
+                            'legacy PS4 archive lacks native package metadata: ' + rel +
+                            '; enrich from original source with backup --resume or import-inode-metadata')
                 raw = prepared_pdb(fs,e)
                 if raw is not None:
                     modified.append(rel)
@@ -876,6 +958,11 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
               'verification': 'streaming-sha256+readback' if readback else 'streaming-sha256',
               'omitted_transfer_evidence': sorted(set(skipped)),
               'detached_playgo_references': modified,
+              'native_inode_entries': sum('native_inode' in e for e in newdirs.values())+
+                                      sum('native_inode' in e for _,e,_ in files.values()),
+              'native_package_dirents': sum('native_dirent' in e for _,e,_ in files.values()),
+              'missing_native_inode_metadata': [rel for rel,e in newdirs.items() if 'native_inode' not in e]+
+                                               [rel for rel,(_,e,_) in files.items() if 'native_inode' not in e],
               'unsupported_xattrs': [e['path'] for e in dirs.values() if e['xattrs'] is None]+
                                     [e['path'] for _,e,_ in files.values() if e['xattrs'] is None]}
     if dry_run:
@@ -926,7 +1013,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
             else:
                 digest=hashlib.sha256(raw).hexdigest() if raw is not None else e['sha256']
                 copy_file(fs.path(rel),path,digest,raw=raw,progress=progress,label=rel,readback=False,
-                          journal=journal,size=len(raw) if raw is not None else e['size'],sync=sync)
+                          journal=journal,size=len(raw) if raw is not None else e['size'],sync=sync,
+                          prepare=(lambda p: apply_native_inode(p,e)) if 'native_inode' in e else None)
                 require(path.stat().st_size == (len(raw) if raw is not None else e['size']),
                         'destination size mismatch: ' + rel)
                 set_attrs(path,e)
@@ -955,8 +1043,11 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
             os.utime(path,ns=(e['atime_ns'],e['mtime_ns']),follow_symlinks=False)
             if 'hardlink_to' in e:
                 require(path.stat().st_ino==v.path(e['hardlink_to']).stat().st_ino,'hardlink mismatch')
+            apply_native_inode(path,e)
+            apply_native_dirent(path,e)
         for rel,e in sorted(newdirs.items(),key=lambda x:x[0].count('/'),reverse=True):
             set_attrs(v.path(rel),e)
+            apply_native_inode(v.path(rel),e)
         if progress:
             progress.log('restore: final filesystem flush and attribute verification')
         sync()
@@ -968,6 +1059,12 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
             if e['xattrs'] is not None:
                 require(all(os.getxattr(p,k,follow_symlinks=False)==base64.b64decode(val)
                             for k,val in e['xattrs'].items()),'restored xattr mismatch: '+rel)
+            if 'native_inode' in e:
+                require(os.getxattr(p,NATIVE_INODE,follow_symlinks=False)==decode_native_inode(e['native_inode']),
+                        'restored Sony inode metadata mismatch: '+rel)
+            if 'native_dirent' in e:
+                require(os.getxattr(p.parent,NATIVE_DIRENT+p.name,follow_symlinks=False)==bytes([e['native_dirent']]),
+                        'restored Sony dirent mismatch: '+rel)
         # No archived transfer task is created by restore. Existing unrelated
         # registrations remain untouched; the preflight rejects selected-title tasks.
         if progress:
@@ -1006,11 +1103,57 @@ def managed(source, writable=False):
         check()
 
 
+def import_inode_metadata(source, output, titles=(), *, dry_run=False):
+    """Enrich legacy package manifests from independently captured native metadata.
+    No payload is copied or hashed; path, size and exact original mtime must match.
+    """
+    source = Path(source)
+    raw = source.read_bytes()
+    data = json.loads(raw)
+    require(data.get('schema') == 1 and isinstance(data.get('titles'), dict),
+            'invalid native metadata evidence')
+    ids = sorted(set(titles) if titles else set(data['titles']))
+    require(ids and all(t in data['titles'] for t in ids), 'missing title evidence')
+    plans = []
+    for p,m in archives(output,ids,hash_payload=False):
+        rows = data['titles'][m['title_id']]
+        require(isinstance(rows,list), 'invalid title evidence')
+        by_path = {e['path']:e for e in rows}
+        require(len(by_path)==len(rows), 'duplicate evidence path')
+        payloads = [e for e in m['entries'] if e['role']=='title' and package_entry(e)]
+        require({e['path'] for e in payloads} == set(by_path),
+                'capture/manifest package inventory differs: '+m['title_id'])
+        for e in payloads:
+            x = by_path[e['path']]
+            require(x['size']==e['size'] and x['mtime_ns']==e['mtime_ns'],
+                    'capture does not match archive size/mtime: '+e['path'])
+            for k in NATIVE_FIELDS:
+                require(k in x and (k not in e or e[k]==x[k]),
+                        'missing/conflicting native metadata: '+e['path'])
+                e[k]=x[k]
+        checked={}
+        for e in m['entries']:
+            validate_entry(e,m['title_id'],checked)
+        m['native_metadata_evidence']={'kind':'capture','sha256':hashlib.sha256(raw).hexdigest(),
+                                       'label':data.get('label')}
+        plans.append((p,m,len(payloads)))
+    if not dry_run:
+        for p,m,_ in plans:
+            atomic_json(p/'manifest.json',m)
+    return {'status':'dry-run' if dry_run else 'native-metadata-imported',
+            'payload_verification':'not-repeated',
+            'titles':[{'title_id':m['title_id'],'packages':n} for _,m,n in plans]}
+
+
 def command(args):
     op=args.command
     progress = None if op=='list' or getattr(args, 'quiet', False) else Progress(verbose=getattr(args, 'verbose', False))
     if op=='verify':
         return verify(args.source,args.titles,progress=progress)
+    if op=='import-inode-metadata':
+        from . import mount as manager
+        with manager.backup_locked(args.output):
+            return import_inode_metadata(args.source,args.output,args.titles,dry_run=args.dry_run)
     if op=='restore':
         from . import mount as manager
         with managed(args.output,writable=True) as (root,flush):
@@ -1018,7 +1161,7 @@ def command(args):
                            progress=progress,readback=args.readback,resume=args.resume,
                            checkpoint=args.checkpoint_mib*1024**2,
                            journal_path=manager.restore_journal(flush.backing, flush.identity),
-                           destination_identity=flush.identity)
+                           destination_identity=flush.identity,native_required=True)
     with managed(args.source) as (root,flush):
         if op=='list':
             return discover(root)
@@ -1032,4 +1175,5 @@ def command(args):
         with manager.backup_locked(args.output):
             return backup(root,args.output,args.titles,dry_run=args.dry_run,
                           resume=args.resume,progress=progress,
-                          checkpoint=args.checkpoint_mib*1024**2,source_identity=flush.identity)
+                          checkpoint=args.checkpoint_mib*1024**2,source_identity=flush.identity,
+                          native_required=True)

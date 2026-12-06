@@ -372,6 +372,20 @@ class TitleTests(unittest.TestCase):
         self.assertEqual(dest.read_bytes(), raw)
         self.assertEqual(result, hashlib.sha256(raw).hexdigest())
 
+    def test_prepare_callback_runs_before_payload(self):
+        import hashlib
+        from psstorage.transfer import Journal
+        source = self.dst.parent/'prepared-source'
+        source.write_bytes(b'payload')
+        dest = self.dst/'prepared-dest'
+        seen = []
+        def prepare(path):
+            seen.append(path.stat().st_size)
+        j = Journal(self.dst.parent/'prepared.json', {'kind':'test'}, interval=4)
+        self.assertEqual(j.copy(source,dest,'file',7,chunk=4,prepare=prepare),
+                         hashlib.sha256(b'payload').hexdigest())
+        self.assertEqual(seen,[0])
+
     def test_checkpoint_completed_file_reuse(self):
         from psstorage.transfer import Journal
         source=self.src/'user/app'/MAG/'app.pkg'
