@@ -24,6 +24,8 @@ def management(argv):
     a.add_argument('--profile', choices=['ps5'], help='explicit experimental SonyUFS profile')
     a.add_argument('--allocator', choices=['default', 'sony'], default='default',
                    help='experimental Sony PS4/PS5 region allocation (requires --rw --profile ps5)')
+    a.add_argument('--writeback-mib', type=int, help='ordered writeback epoch size in MiB (0 disables; driver default 128)')
+    a.add_argument('--sync-writeback', action='store_true', help='disable asynchronous epoch submission for comparison')
     a.add_argument('--mount-timeout', type=float, help='FUSE startup timeout in seconds (PS5: 180, ordinary UFS: 15)')
     a.add_argument('--rw', '--read-write', dest='read_write', action='store_true',
                    help='EXPERIMENTAL: permit writes to an image or offline PS5 block device')
@@ -74,7 +76,9 @@ def management(argv):
             result = manager.mount(args.source, args.target, args.fuse_bin, args.allow_other,
                                    read_write=args.read_write, **({'profile': args.profile} if args.profile else {}),
                                    **({'mount_timeout': args.mount_timeout} if args.mount_timeout is not None else {}),
-                                   **({'allocator': args.allocator} if args.allocator != 'default' else {}))
+                                   **({'allocator': args.allocator} if args.allocator != 'default' else {}),
+                                   **({'writeback_mib': args.writeback_mib} if args.writeback_mib is not None else {}),
+                                   **({'sync_writeback': True} if args.sync_writeback else {}))
         elif args.command in ('list', 'backup', 'verify', 'restore'):
             from .titles import command
             result = command(args)
