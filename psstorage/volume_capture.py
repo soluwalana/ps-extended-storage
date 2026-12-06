@@ -276,7 +276,7 @@ class Layout:
                 continue
             rel = entry['path']
             files[rel] = (None,entry,None)
-            if not rel.endswith('.pkg') or 'hardlink_to' in entry:
+            if entry['role'] == 'transfer-evidence' or not rel.endswith('.pkg') or 'hardlink_to' in entry:
                 continue
             raw = decode_native_identity(entry['native_identity'])
             number,gen = struct.unpack_from('<II',raw,24)
@@ -358,7 +358,7 @@ def removal_plan(root, inventory):
                 continue
             ino = struct.unpack_from('<I',base64.b64decode(e['native_identity']),24)[0]
             removed.add(ino)
-            if e['type']=='file' and e['path'].lower().endswith(('.pkg','.pfs')) and v.path(e['path']).stat().st_nlink==1:
+            if e['role']=='title' and e['type']=='file' and e['path'].lower().endswith(('.pkg','.pfs')) and v.path(e['path']).stat().st_nlink==1:
                 omitted.add(ino)
     require(all(not any(other.startswith(r+'/') for r in roots if r!=other)
                 for other in roots),'nested removal roots')
@@ -370,11 +370,13 @@ def capture_stripped(root, backing, layout, desc, destination, roots, removed, m
     then publish only after clean unmount and a second ownership audit.
     """
     from . import mount as manager
-    from .titles import discover, read_identity, INODE_FREE, TASK_ROOTS
-    from .bgft import Volume
+    from .titles import discover, read_identity, INODE_FREE
     root = Path(root)
     destination = Path(destination)
     require(not os.path.lexists(destination),'template destination exists')
+    original_inventory = discover(root)
+    require(not original_inventory['unresolved_tasks'], 'unresolved BGFT tasks; cannot capture template')
+    retained_orphans = original_inventory['orphan_tasks']
     stage = Path(tempfile.mkdtemp(prefix='.capture-',dir=destination.parent))
     image = stage/'volume.img'
     try:
@@ -394,10 +396,11 @@ def capture_stripped(root, backing, layout, desc, destination, roots, removed, m
                 require(read_identity(Path(mp))==read_identity(root),'clone root identity differs')
                 for rel in roots:
                     shutil.rmtree(Path(mp)/rel)
-                require(not discover(mp)['titles'],'title objects remain after extraction')
-                v = Volume(mp)
-                require(not any(v.children(parent) for parent in TASK_ROOTS),
-                        'unresolved BGFT tasks remain; cannot publish reusable template')
+                remaining = discover(mp)
+                require(not remaining['titles'],'title objects remain after extraction')
+                require(not remaining['unresolved_tasks'] and
+                        remaining['orphan_tasks'] == retained_orphans,
+                        'unexpected BGFT tasks remain after extraction')
                 for ino in removed:
                     # Hardlinks extending beyond selected title roots are not
                     # supported for a stripped template.
@@ -434,7 +437,8 @@ def capture_stripped(root, backing, layout, desc, destination, roots, removed, m
         image.chmod(0o400)
         manifest = dict(schema=vt.SCHEMA,kind='native-stripped-volume',volume=final,
                         content=content,extraction={'removed_roots':roots,
-                        'removed_inodes':len(removed),'source_header_sha256':desc['header_sha256']})
+                        'removed_inodes':len(removed),'source_header_sha256':desc['header_sha256'],
+                        'retained_orphan_tasks':retained_orphans})
         atomic(stage/'manifest.json',manifest)
         vt.verify(stage,master)
         require(not os.path.lexists(destination),'template appeared during extraction')
@@ -491,6 +495,7 @@ def association(root, output, inventory, plans, context, *, dry_run=False):
                     'existing template does not match source lineage')
         fuse_bin = None
         if not exists and not dry_run:
+            require(not inventory['unresolved_tasks'], 'unresolved BGFT tasks; cannot capture template')
             fuse_bin = resolve_fuse_bin(getattr(context,'template_fuse_bin',None),context.fuse_bin)
         roots,omit,removed = removal_plan(root,inventory) if not exists and not dry_run else ([],set(),set())
         layout = Layout(mapped,desc).scan(omit)

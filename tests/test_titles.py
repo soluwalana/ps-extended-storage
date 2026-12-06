@@ -130,6 +130,41 @@ class TitleTests(unittest.TestCase):
         self.assertIn('system_data/priv/appmeta/'+MAG,rows[0]['roots'])
         self.assertEqual(rows[0]['transfer_tasks'],[TASK])
 
+    def test_native_ps4_full_task_discovery_and_archive(self):
+        from psstorage import titles
+        from psstorage.bgft import require as original_require
+        task = 'user/bgft/task/1000000a'
+        dlc = 'UP4139-CUSA02421_01-MAMA02GP40000004'
+        raw = PDB(0, ((0x7c,MAG.encode()), (0x74,dlc.encode()),
+                      (0x69,b'DLC name'), (0x191,b'12345678')), ((3,4),)).encode()
+        for name in ('d0.pdb','d1.pdb'):
+            self.put(task+'/'+name,raw)
+        self.put(task+'/f0.pdb',b'')
+        self.put(task+'/delta.pkg',b'opaque delta')
+        self.put(task+'/app.json',b'{"task":"opaque"}')
+        self.put(task+'/pfs.pbm',b'new')
+        self.put(task+'/pfs.pbm.backup',b'old')
+        orphan = 'user/bgft/task/1000000b'
+        orphan_raw = PDB(0, ((0x7c,b'CUSA00001'),
+                            (0x74,b'UP0001-CUSA00001_00-ORPHAN0000000000'))).encode()
+        for name in ('d0.pdb','d1.pdb'):
+            self.put(orphan+'/'+name,orphan_raw)
+        inventory = discover(self.src)
+        row = inventory['titles'][0]
+        self.assertEqual(row['display_name'],'Magicka')
+        self.assertEqual(row['transfer_tasks'],[TASK,task])
+        self.assertEqual(inventory['unresolved_tasks'],[])
+        self.assertEqual([o['path'] for o in inventory['orphan_tasks']],[orphan])
+        with patch.object(titles,'require',side_effect=lambda ok,msg:
+                None if msg in ('backup must be on separate host storage',
+                                'archive must be on separate host storage') else original_require(ok,msg)):
+            backup(self.src,self.out,[MAG])
+            verify(self.out,[MAG])
+            restore(self.out,self.dst,[MAG],sync=lambda:None)
+        for p in (self.src/task).iterdir():
+            self.assertEqual((self.dst/task/p.name).read_bytes(),p.read_bytes())
+        self.assertFalse((self.dst/orphan).exists())
+
     def test_ps5_native_title_fields(self):
         content = b'IP9100-PPSA01325_00-PREINMASTER00000'
         parent = 'ps5/user/app/'+PS5

@@ -83,7 +83,7 @@ def load_plan(path, files, selected_ids):
             'unsupported placement geometry')
     planned = plan['packages']
     expected = {rel for rel, (_,e,_) in files.items()
-                if plan['title'] in rel.split('/') and rel.endswith('.pkg') and 'hardlink_to' not in e}
+                if e.get('role') != 'transfer-evidence' and plan['title'] in rel.split('/') and rel.endswith('.pkg') and 'hardlink_to' not in e}
     require(bool(expected) and set(planned) == expected, 'placement plan must cover every canonical package of the selected title')
     result = {}
     for rel, layout in planned.items():
