@@ -1,7 +1,7 @@
 """Read-only PBM relocation experiment on already-mounted SonyUFS images.
 
 Capture native and restored images independently; compare reports off-line.
-No keys, package contents, or raw PBM bytes are emitted.
+No keys or package payload bytes are emitted; only PBM headers and hashes.
 """
 import argparse
 import hashlib
@@ -229,20 +229,54 @@ def compare(reports):
                 continue
             title=x['title']
             require(title==y['title'],'inconsistent title owner')
+            def title_payloads(report):
+                return {p:(v['size'],v['fingerprint']) for p,v in report['packages'].items()
+                        if v['title']==title}
+            same_title_payloads = title_payloads(a)==title_payloads(b)
             pbms=[]
             for p in sorted(a['pbms'].keys() & b['pbms'].keys()):
                 u,v=a['pbms'][p],b['pbms'][p]
                 if u['title'] != title or v['title'] != title or p.endswith('.backup'):
                     continue
                 hu,hv=bytes.fromhex(u['header_hex']),bytes.fromhex(v['header_hex'])
+                # A changing field that tracks a changing filesystem address is
+                # only a candidate, never evidence of a writable PBM field.
+                candidates=[]
+                fields=('inode','generation','inode_byte_offset','first_data_byte','last_data_byte')
+                for field in fields:
+                    old,new=x[field],y[field]
+                    if old is None or new is None or old==new:
+                        continue
+                    values=[(field,old,new)]
+                    if field.endswith('_byte') or field=='inode_byte_offset':
+                        fa,fb=a['geometry']['fsize'],b['geometry']['fsize']
+                        if old%fa==0 and new%fb==0:
+                            values.append((field+'_fragment',old//fa,new//fb))
+                    for name,old,new in values:
+                        for width in (4,8):
+                            if not (0<=old<1<<(width*8) and 0<=new<1<<(width*8)):
+                                continue
+                            for endian in ('little','big'):
+                                start=0
+                                old_bytes=old.to_bytes(width,endian)
+                                new_bytes=new.to_bytes(width,endian)
+                                while True:
+                                    at=hu.find(old_bytes,start)
+                                    if at<0:
+                                        break
+                                    if hv[at:at+width]==new_bytes:
+                                        candidates.append(dict(field=name,offset=at,width=width,endian=endian))
+                                    start=at+1
                 pbms.append(dict(path=p,kind=u['kind'],same_sha256=u['sha256']==v['sha256'],
                     header_same=u['header_sha256']==v['header_sha256'],
                     bitmap_body_same=u['body_sha256']==v['body_sha256'],
                     both_footers_valid=u['footer_valid'] and v['footer_valid'],
                     both_backups_match=u['backup_matches'] is True and v['backup_matches'] is True,
-                    changed_header_offsets=[i for i,(c,d) in enumerate(zip(hu,hv)) if c!=d]))
+                    changed_header_offsets=[i for i,(c,d) in enumerate(zip(hu,hv)) if c!=d],
+                    address_field_candidates=candidates))
             pairs.append(dict(a=a['label'],b=b['label'],native_pair=a['kind']==b['kind']=='native',
                 path=rel,title=title,full_package_identity=a['fingerprint_mode']=='full-sha256',
+                same_title_payload_inventory=same_title_payloads,
                 inode_changed=x['inode']!=y['inode'],generation_changed=x['generation']!=y['generation'],
                 data_layout_changed=x['data_layout_sha256']!=y['data_layout_sha256'],
                 indirect_layout_changed=x['indirect_layout_sha256']!=y['indirect_layout_sha256'],
@@ -280,7 +314,8 @@ def main():
                 if not (row['data_layout_changed'] or row['inode_changed'] or row['indirect_layout_changed']):
                     continue
                 print(f"{row['a']} -> {row['b']} {row['path']}: "
-                      f"native={row['native_pair']} inode_changed={row['inode_changed']} "
+                      f"native={row['native_pair']} same_title_payloads={row['same_title_payload_inventory']} "
+                      f"inode_changed={row['inode_changed']} "
                       f"data_changed={row['data_layout_changed']} indirect_changed={row['indirect_layout_changed']} "
                       f"identical_PBMs={sum(p['same_sha256'] for p in row['pbms'])}/{len(row['pbms'])}",
                       file=sys.stderr)
