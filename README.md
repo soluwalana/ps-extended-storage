@@ -46,6 +46,28 @@ psstorage close /path/to/image-or-device
 
 The JSON output contains the decrypted device path in `mapper`. The default is read-only; explicitly pass `--rw` for writes to disposable offline storage. `unlock` and `lock` are aliases for `open` and `close`. Close by the original source path, not the mapper path. The manager reserves the backing source against other managed mounts, flushes writable standalone mappings before closing, and detaches image loop devices. No FUSE driver is required. Standalone close does not synchronize Sony plaintext capacity accounting; raw experiments are responsible for preserving it if they change allocation metadata.
 
+## Experimental exact package placement
+
+For a controlled restore on a disposable original-volume baseline, pass a native placement plan to restore:
+
+```sh
+psstorage restore --source /path/to/backups --output /mnt/ps5-rw \
+    --preserve-inode-identity --readback --exact-placement /path/to/placement.json CUSA00473
+```
+
+Use the Sony allocator and PS5 profile. The plan binds the original filesystem
+ID, inode geometry, inode and generation, package size, ordered full-block
+data runs and indirect table addresses. The driver checks free bitmaps before
+claiming the specified blocks through ordinary allocation accounting. It
+zero-initializes the entire package before publishing its exact map, then
+restore writes and verifies the payload normally. Expect additional I/O.
+The first version is limited to dense, full-block PS4 packages with at most
+double indirect addressing and 1,048,576 data blocks; resume and cross-volume
+identity overrides are rejected. A conflicting address fails instead of
+falling back. Use a fresh disposable baseline after any incomplete attempt.
+Capture the restored device independently to verify the physical map before
+console attachment. No placement plan is used without the explicit flag.
+
 ## Experimental read/write mounting
 
 Use only a disposable writable clone; upstream fuse-ufs write support is experimental and can corrupt filesystem structures. Never test on the original drive or sole backup. The `--rw` (alias `--read-write`) flag enables writes through the loop, dm-crypt and FUSE layers. It accepts writable image files and offline Linux block devices (physical writes require `--profile ps5`). It rejects images with no write permission bits or existing loop attachments, and block devices that are read-only, mounted or have dependent devices. Physical restore journals live in root-only `/var/lib/psstorage`; image journals remain beside the image. Keep a verified backup before writing a real drive. Do not attach or modify an image concurrently with a writable mount.

@@ -250,8 +250,12 @@ def sony_ps5_payload(entry):
             entry.get('size', 0) >= 128 * 1024**2)
 
 
-def prepare_payload(path, entry, allocator):
+def prepare_payload(path, entry, allocator, placement=None):
     apply_native_inode(path, entry)
+    if placement is not None:
+        from .placement import XATTR
+        require(path.stat().st_size == 0, 'exact placement requires an empty package')
+        os.setxattr(path, XATTR, placement, follow_symlinks=False)
     if allocator == 'sony' and sony_ps5_payload(entry):
         os.setxattr(path, PACKAGE_HINT, b'\x05', follow_symlinks=False)
 
@@ -1056,7 +1060,12 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
             readback=False, resume=False, checkpoint=DEFAULT_INTERVAL,
             journal_path=None, destination_identity=None, native_required=False, allocator='default',
             sanitize_bgft=False, preserve_inode_identity=False, support_source=None,
-            allow_cross_volume_identity=False, package_identity_only=False):
+            allow_cross_volume_identity=False, package_identity_only=False, exact_placement=None):
+    if exact_placement is not None:
+        require(preserve_inode_identity and not package_identity_only and not allow_cross_volume_identity,
+                '--exact-placement requires full original-volume inode identity preservation')
+        require(allocator == 'sony' and readback and not resume,
+                '--exact-placement requires Sony allocator and --readback; resume is unsupported')
     require(not package_identity_only or preserve_inode_identity,
             '--package-identity-only requires --preserve-inode-identity')
     require(not package_identity_only or support_source is None,
@@ -1104,6 +1113,12 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                             'PS4 package archive lacks native modrev: ' + rel +
                             '; re-extract or verify/enrich with backup --resume from the original source')
                 files[rel]=(fs,e,None)
+    placement_wires = {}
+    if exact_placement is not None:
+        from .placement import load_plan, XATTR
+        placement_wires = load_plan(exact_placement, files, selected_ids)
+        require(os.getxattr(v.root, XATTR, follow_symlinks=False) == b'\x01',
+                'upgrade driver: exact package placement unavailable')
     if support_source is not None:
         require(preserve_inode_identity and all(t.startswith('CUSA') for t in selected_ids),
                 'support source requires PS4-only inode identity restoration')
@@ -1169,6 +1184,9 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
         binding['allow_cross_volume_identity'] = True
     if package_identity_only:
         binding['package_identity_only'] = True
+    if placement_wires:
+        binding['exact_placement'] = {p: hashlib.sha256(w).hexdigest()
+                                      for p, w in sorted(placement_wires.items())}
     if portable_ps4:
         binding['portable_ps4_inode'] = 'bitmap-home-v1'
     if support_source is not None:
@@ -1262,6 +1280,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     if support_source is not None:
         report['support_directories'] = sorted(e['path'] for e in supplemental
                                                if e['path'] in PS4_SUPPORT_DIRS)
+    if placement_wires:
+        report['exact_placement_paths'] = sorted(placement_wires)
     if dry_run:
         return {**report, 'status':'dry-run'}
     require(sync is not None, 'restore requires a filesystem flush callback')
@@ -1315,7 +1335,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                         package_creation(path, e, allocator, rel in exact_files):
                     copy_file(fs.path(rel),path,digest,raw=raw,progress=progress,label=rel,readback=False,
                               journal=journal,size=len(raw) if raw is not None else e['size'],sync=sync,
-                              prepare=lambda p: prepare_payload(p,e,allocator))
+                              prepare=lambda p: prepare_payload(p,e,allocator,placement_wires.get(rel)))
                 require(path.stat().st_size == (len(raw) if raw is not None else e['size']),
                         'destination size mismatch: ' + rel)
                 set_attrs(path,e)
@@ -1431,7 +1451,8 @@ def command(args):
                            allocator=flush.allocator, sanitize_bgft=args.sanitize_bgft,
                            preserve_inode_identity=args.preserve_inode_identity, support_source=support_root,
                            allow_cross_volume_identity=args.allow_cross_volume_identity,
-                           package_identity_only=args.package_identity_only)
+                           package_identity_only=args.package_identity_only,
+                           exact_placement=getattr(args, 'exact_placement', None))
     with managed(args.source) as (root,flush):
         if op=='list':
             return discover(root)
