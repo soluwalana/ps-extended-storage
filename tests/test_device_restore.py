@@ -13,13 +13,14 @@ class DeviceRestoreTests(unittest.TestCase):
     def test_same_lineage_in_place_even_with_force(self):
         self.assertEqual(decide(volume(),volume(),1000,False),'in-place')
         self.assertEqual(decide(volume(),volume(),1000,True),'in-place')
-    def test_wrong_lineage_requires_force_and_exact_capacity(self):
+    def test_wrong_lineage_requires_force_and_rejects_growth(self):
         with self.assertRaisesRegex(ValueError,'use --force'):
             decide(volume('b'),volume(),1000,False)
         self.assertEqual(decide(volume('b'),volume(),1000,True),'replace')
         self.assertEqual(decide(None,volume(),1000,True),'replace')
-        with self.assertRaisesRegex(ValueError,'different-capacity'):
-            decide(None,volume(),500,True)
+        self.assertEqual(decide(None,volume(),500,True),'replace')
+        with self.assertRaisesRegex(ValueError,'larger-capacity'):
+            decide(None,volume(),1500,True)
     def test_ps5_portable(self):
         self.assertEqual(decide(volume('b'),None,1000,False),'in-place')
         with self.assertRaises(ValueError):

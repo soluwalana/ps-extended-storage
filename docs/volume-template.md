@@ -191,11 +191,10 @@ diagnosis. The device must be a whole disk without dependent devices; the
 operator must select the correct physical disk. A write interrupted after
 deployment begins can leave the target unusable.
 
-The current prototype requires exact raw capacity for forced replacement.
-Different-capacity synthesis needs validated final-CG geometry, summary and
-inode-3 resizing (including the opaque tail); --force cannot override this.
-An independently validated compatible resized volume may be restored in place
-if the archive fits. PS5-only direct restores require an already formatted
+Forced replacement supports smaller raw capacities experimentally. Growth is
+not implemented. The verified staging image is shrunk before title restoration;
+retained inode numbers and data offsets are never relocated. All allocation
+bounds and ownership must pass. See the resize experiment below. PS5-only direct restores require an already formatted
 valid volume and do not use a PS4 template. One PS4 title per direct restore
 is supported. Manual overrides and resume remain available on managed mounts.
 
@@ -206,3 +205,43 @@ The CLI now escalates privileged commands internally when invoked as a normal us
 ## Native PS4 BGFT compatibility
 
 Native PS4 tasks use hexadecimal identifiers and flat regular-file inventories. PDB storage and secondary lengths are preserved separately, including padding. Owned task directories are archived in full; task-local JSON and PBM snapshots are opaque evidence rather than installed package descriptors. Exact package placement excludes task-local delta files. Display names require matching base content identity. Known orphan tasks remain in the stripped template and are recorded in its manifest; unresolved tasks still block extraction. The explicit post-transfer cleanup and Magicka sanitizer remain restricted to pair-only tasks. Older archives missing newly discovered task files require fresh backup rather than resume enrichment.
+
+
+## Smaller-drive replacement and modulo placement (experimental)
+
+Use the ordinary restore command with --force on an incompatible target.
+Its actual byte capacity is read from the block device. A smaller target
+causes the template to be cloned and shrunk on host storage before the
+ordinary exact restore; the physical target is untouched until that staged
+restore and clean-unmount verification succeed. --dry-run audits the
+template and checks the new bounds without changing the drive.
+
+For the observed 500 GB -> 256 GB geometry, 144 CGs become 74, with 231488
+fragments in the final group. Dropped groups must have no live inodes or
+allocations apart from their reserved structures. Retained inode numbers,
+generations, encryption header, fs_id, and physical sector offsets do not
+change. The final CG's fragment and cluster maps, global summary, geometry
+and checksums of primary and alternate SBs, and raw capacity record are
+updated. Only changed metadata sectors are encrypted with the original
+key/tweak. The inode-3 record array is shortened, vacated slots zeroed,
+opaque old tail preserved at its absolute offsets, and changed records
+rebuilt with the existing eager allocator policy (including the observed
+H0 terminal-fragment convention). This tail policy is an experiment, not
+an independently established native resize algorithm.
+
+Default exact placement fails if any selected inode or payload address is
+outside the target. For a separate experiment, add:
+
+    --experiment-modulo-placement
+
+This changes the package data and indirect table CG indices to
+source_cg % target_ncg while retaining the local fragment offset. In-range
+CGs do not change. Inode identities are never wrapped; out-of-range inode
+numbers, a run extending beyond the partial final group, overlapping
+translated extents, reserved-space conflicts or live allocations fail.
+The original archived plan is never modified. This is not a portability
+guarantee: it is a deliberately explicit experiment in physical placement.
+--force is still required to replace an incompatible target. A compatible
+existing smaller volume can use the modulo option without reformatting.
+
+The smaller-drive path has not yet been validated on a native console.

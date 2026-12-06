@@ -237,7 +237,7 @@ def check_archive(source, title, placement, volume):
 
 
 def restore_image(template, source, output, mountpoint, title, placement, ps5_titles,
-                  fuse_bin, master):
+                  fuse_bin, master, *, target_size=None, experiment_modulo=False):
     """One exact PS4 title followed by optional portable PS5 titles.
 
     Keep any failed work image for diagnosis. A failed restore never returns
@@ -273,6 +273,13 @@ def restore_image(template, source, output, mountpoint, title, placement, ps5_ti
     # The manager will reject active/stacked mounts as well.
     manager.check_state_dir()
     clone = instantiate(template, output, master)
+    resize_report=None
+    if target_size is not None and target_size!=clone['volume']['geometry']['size_bytes']:
+        from .volume_resize import shrink_image
+        if not isinstance(placement,dict):
+            placement=json.loads(Path(placement).read_text())
+        final,placement,resize_report=shrink_image(output,master,target_size,archive,placement,experiment_modulo)
+        clone['volume']=final
 
     def restore_batch(titles, exact):
         return title_command(argparse.Namespace(
@@ -303,7 +310,7 @@ def restore_image(template, source, output, mountpoint, title, placement, ps5_ti
         print('Incomplete work image retained; do not deploy: ' + str(output), file=sys.stderr)
         raise
     return {'status': 'restored-image', 'image': str(output),
-            'volume': final, 'restores': reports, 'native_validation': 'required'}
+            'volume': final, 'restores': reports, 'resize':resize_report, 'native_validation': 'required'}
 
 
 def add_parser(sub):

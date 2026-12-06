@@ -64,6 +64,8 @@ def management(argv):
         if op == 'restore':
             a.add_argument('--force', action='store_true',
                            help='BLOCK DEVICE ONLY: replace an incompatible drive with the original verified PS4 template; destroys existing contents')
+            a.add_argument('--experiment-modulo-placement', action='store_true',
+                           help='EXPERIMENTAL: wrap out-of-range package CG indices modulo target CG count; never remap inode identities')
             a.add_argument('--work-dir', help='host staging directory for forced block-device replacement')
             a.add_argument('--fuse-bin', help='driver executable for direct block-device restore')
             a.add_argument('--exact-placement', metavar='PLAN',

@@ -3,7 +3,7 @@
 Matching lineage: mount and restore in place.
 Wrong lineage or invalid format: refuse unless explicitly forced. Prepare a
 fully restored, verified host image before opening the target for writing.
-Different-capacity template replacement is intentionally unsupported.
+Smaller-device replacement uses an experimental verified staging-image shrink.
 """
 import argparse
 import fcntl
@@ -79,8 +79,8 @@ def decide(actual, expected, size, force):
     if compatible(actual,expected):
         return 'in-place'
     require(force,'target format or volume identity differs; use --force to replace its contents')
-    require(size==expected['geometry']['size_bytes'],
-            'different-capacity template replacement is not supported; --force cannot override size')
+    require(size<=expected['geometry']['size_bytes'],
+            'larger-capacity template replacement is not supported')
     return 'replace'
 
 
@@ -153,6 +153,7 @@ def deploy(image, requested, binding):
 
 def restore_device(args):
     from .titles import archives, command as title_command
+    from .volume_resize import target_geometry, placement_for_target, plan_resize
     # Direct restore chooses identity and placement from authoritative archives.
     # Existing experimental manual overrides remain available on managed mounts.
     require(not any(getattr(args,k,None) for k in
@@ -165,6 +166,8 @@ def restore_device(args):
     ps5=[m['title_id'] for _,m in selected if m['title_id'].startswith('PPSA')]
     require(len(ps4)<=1,'direct restore currently supports one PS4 title per operation')
     require(not args.force or ps4,'--force requires a PS4 archive with a volume template')
+    modulo=getattr(args,'experiment_modulo_placement',False)
+    require(not modulo or ps4,'--experiment-modulo-placement requires a PS4 archive')
     expected=None
     template=None
     placement=None
@@ -201,14 +204,27 @@ def restore_device(args):
                 invalid=str(exc)
             if ps4 and compatible(actual,expected):
                 sb=read_aligned(reader,derive(reader,master),0x10000,8192)
-                check_bounds(archive,placement,actual['geometry'],
-                             struct.unpack_from('<q',sb,1080)[0])
+                size_frags=struct.unpack_from('<q',sb,1080)[0]
+                in_place_plan,moves=placement_for_target(placement,actual['geometry'],size_frags,modulo)
+                check_bounds(archive,in_place_plan,actual['geometry'],size_frags)
         action=decide(actual,expected,initial[2],args.force)
         report=dict(target=target,bytes=initial[2],action=action,actual=actual,
                     invalid_format=invalid,expected_header_sha256=expected['header_sha256'] if expected else None,
                     titles=[m['title_id'] for _,m in selected])
+        if action=='replace' and initial[2]<expected['geometry']['size_bytes']:
+            newg,frags=target_geometry(expected['geometry'],initial[2])
+            candidate,moves=placement_for_target(placement,newg,frags,modulo)
+            check_bounds(archive,candidate,newg,frags)
+            # Full retained-ownership and proposed-placement audit, read-only.
+            template_image,_=vt.load_template(template)
+            vt.verify(template,master)
+            with RawReader(template_image) as template_raw:
+                resize_report,_,_,_=plan_resize(template_raw,master,initial[2],archive,placement,modulo)
+            report['resize']=resize_report
+        elif ps4 and action=='in-place':
+            report['remapped_extents']=moves
         if args.dry_run:
-            return dict(report,status='dry-run',validation='identity and bounds only; allocation conflicts checked during restore')
+            return dict(report,status='dry-run',validation='identity and bounds checked; resize ownership checked where applicable; allocation conflicts checked during restore')
         mp=Path(tempfile.mkdtemp(prefix='psstorage-device-mount-'))
         try:
             if action=='replace':
@@ -220,7 +236,8 @@ def restore_device(args):
                 image=stage/'restore.img'
                 try:
                     restored=vt.restore_image(template,args.source,image,mp,archive['title_id'],
-                                              placement,ps5,args.fuse_bin,master)
+                                              placement,ps5,args.fuse_bin,master,
+                                              target_size=initial[2],experiment_modulo=modulo)
                     digest=deploy(image,requested,initial)
                     with RawReader(target) as reader:
                         final=vt.describe(reader,master,empty=False)
@@ -247,7 +264,7 @@ def restore_device(args):
                         resume=False,checkpoint_mib=args.checkpoint_mib,support_source=None,
                         sanitize_bgft=False,preserve_inode_identity=exact,
                         allow_cross_volume_identity=False,package_identity_only=False,
-                        exact_placement=placement if exact else None)))
+                        exact_placement=in_place_plan if exact else None)))
             finally:
                 manager.unmount(str(mp))
             with RawReader(target) as reader:
