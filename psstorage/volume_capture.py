@@ -447,6 +447,25 @@ def capture_stripped(root, backing, layout, desc, destination, roots, removed, m
         raise
 
 
+def resolve_fuse_bin(explicit, inherited):
+    """Resolve before expensive extraction; old mounts may name a rebuilt binary."""
+    if explicit:
+        found = shutil.which(explicit)
+        require(found is not None, 'backup --fuse-bin is not executable: '+explicit)
+        return os.path.abspath(found)
+    if inherited:
+        # /proc/PID/exe can end in " (deleted)" after a binary rebuild.
+        if inherited.endswith(' (deleted)'):
+            inherited = inherited[:-len(' (deleted)')]
+        found = shutil.which(inherited)
+        if found:
+            return os.path.abspath(found)
+    found = shutil.which('fuse-ufs') or shutil.which('fuse-ufs-bin')
+    require(found is not None,
+            'template extraction requires fuse-ufs; specify backup --fuse-bin /path/to/fuse-ufs-bin')
+    return os.path.abspath(found)
+
+
 def association(root, output, inventory, plans, context, *, dry_run=False):
     """Called under source mount and backup-library locks, before payload copy."""
     if not any(row['title_id'].startswith('CUSA') for row,_ in plans):
@@ -469,6 +488,9 @@ def association(root, output, inventory, plans, context, *, dry_run=False):
             manifest = vt.verify(destination,master)
             require(all(manifest['volume'][k]==desc[k] for k in ('geometry','fs_id','header_sha256')),
                     'existing template does not match source lineage')
+        fuse_bin = None
+        if not exists and not dry_run:
+            fuse_bin = resolve_fuse_bin(getattr(context,'template_fuse_bin',None),context.fuse_bin)
         roots,omit,removed = removal_plan(root,inventory) if not exists and not dry_run else ([],set(),set())
         layout = Layout(mapped,desc).scan(omit)
         result = {}
@@ -483,7 +505,7 @@ def association(root, output, inventory, plans, context, *, dry_run=False):
             templates.mkdir(mode=0o700,parents=True,exist_ok=True)
             require(templates.is_dir() and not templates.is_symlink(),'unsafe template library')
             manifest = capture_stripped(root,context.backing,layout,desc,destination,
-                                        roots,removed,master,context.fuse_bin)
+                                        roots,removed,master,fuse_bin)
         for binding in result.values():
             binding['volume_template']['content_sha256'] = manifest['content']['sha256']
         return result

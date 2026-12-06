@@ -198,3 +198,5 @@ An independently validated compatible resized volume may be restored in place
 if the archive fits. PS5-only direct restores require an already formatted
 valid volume and do not use a PS4 template. One PS4 title per direct restore
 is supported. Manual overrides and resume remain available on managed mounts.
+
+If the source mount predates driver-path recording, or its executable was rebuilt, pass `--fuse-bin /absolute/path/to/fuse-ufs-bin` to `psstorage backup`. Driver resolution occurs before building the temporary extraction image; existing verified templates do not require a second FUSE instance.

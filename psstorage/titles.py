@@ -1513,6 +1513,7 @@ def command(args):
         if progress:
             progress.log('backup: acquiring archive output lock')
         with manager.backup_locked(args.output):
+            flush.template_fuse_bin = getattr(args, 'fuse_bin', None)
             return backup(root,args.output,args.titles,dry_run=args.dry_run,
                           resume=args.resume,progress=progress,
                           checkpoint=args.checkpoint_mib*1024**2,source_identity=flush.identity,

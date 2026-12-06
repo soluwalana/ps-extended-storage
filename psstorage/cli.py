@@ -82,6 +82,7 @@ def management(argv):
                               help='omit only Magicka-owned BGFT pairs referenced by its PlayGo PDBs; never rewrite PlayGo')
             a.set_defaults(sanitize_bgft=False)
         if op == 'backup':
+            a.add_argument('--fuse-bin', help='driver executable for automatic PS4 template extraction; default: source mount executable or PATH')
             a.add_argument('--all', action='store_true')
             a.add_argument('--resume', action='store_true', help='resume durable partial files, verify completed archives, or migrate a legacy library index')
         a.add_argument('--json', action='store_true', help='machine-readable output (default)')
