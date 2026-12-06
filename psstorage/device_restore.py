@@ -1,0 +1,262 @@
+"""Guarded restore to an offline whole block device.
+
+Matching lineage: mount and restore in place.
+Wrong lineage or invalid format: refuse unless explicitly forced. Prepare a
+fully restored, verified host image before opening the target for writing.
+Different-capacity template replacement is intentionally unsupported.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import struct
+import sys
+import tempfile
+
+from . import mount as manager, volume_template as vt
+from .block import RawReader
+from .bgft import require
+from .extended import read_master, derive, read_aligned
+
+CHUNK = 16*1024*1024
+GETSIZE = 0x80081272
+
+
+def is_block_output(path):
+    try:
+        return stat.S_ISBLK(os.stat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def diskseq(dev):
+    path = Path('/sys/dev/block')/f'{os.major(dev)}:{os.minor(dev)}'/'diskseq'
+    try:
+        return path.read_text().strip()
+    except FileNotFoundError:
+        return None
+
+
+def target_snapshot(path):
+    """Read-only target binding. Never infer a device from its capacity."""
+    path = Path(path).resolve(strict=True)
+    with RawReader(path) as r:
+        s = os.fstat(r.fd)
+        require(stat.S_ISBLK(s.st_mode),'target must be a block device')
+        require(r.size >= 0x20000 and r.size%512==0,'invalid target size')
+        return (str(path),s.st_rdev,r.size,diskseq(s.st_rdev),
+                hashlib.sha256(r.read_at(0,0x10000)).hexdigest())
+
+
+def check_offline(path):
+    manager.check_block_write(str(path))
+    rows = json.loads(manager.run('lsblk','--json','--paths','--output',
+                                  'NAME,TYPE','--',str(path)))['blockdevices']
+    require(len(rows)==1 and rows[0].get('type')=='disk' and not rows[0].get('children'),
+            'target must be an offline whole disk without dependent devices')
+    require(not any(os.path.samefile(str(path),x['source'])
+                    for x in manager.status() if os.path.exists(x['source'])),
+            'target is managed; unmount or close it first')
+
+
+def compatible(actual, expected):
+    if actual is None:
+        return False
+    return (actual['header_sha256']==expected['header_sha256'] and
+            actual['fs_id']==expected['fs_id'] and
+            all(actual['geometry'][k]==expected['geometry'][k] for k in
+                ('type','byte_order','bsize','fsize','frag','ipg','fpg','iblkno',
+                 'sblkno','cblkno','dblkno')))
+
+
+def decide(actual, expected, size, force):
+    if expected is None:
+        require(actual is not None,'PS5 restore requires a valid formatted destination')
+        return 'in-place'
+    if compatible(actual,expected):
+        return 'in-place'
+    require(force,'target format or volume identity differs; use --force to replace its contents')
+    require(size==expected['geometry']['size_bytes'],
+            'different-capacity template replacement is not supported; --force cannot override size')
+    return 'replace'
+
+
+def check_bounds(archive, placement, geometry, size_frags):
+    from .titles import decode_native_identity
+    for entry in archive['entries']:
+        raw=decode_native_identity(entry['native_identity'])
+        ino,=struct.unpack_from('<I',raw,24)
+        require(ino<geometry['ncg']*geometry['ipg'],
+                'required inode outside destination: '+entry['path'])
+    frag=geometry['frag']
+    for rel,layout in placement['packages'].items():
+        require(all(first+count*frag<=size_frags for first,count in layout['runs']) and
+                all(ptr+frag<=size_frags for _,_,ptr in layout['tables']),
+                'required package extent outside destination: '+rel)
+
+
+def write_exact(fd,data,offset):
+    while data:
+        n=os.pwrite(fd,data,offset)
+        if n<=0:
+            raise OSError('short block device write')
+        offset+=n
+        data=data[n:]
+
+
+def deploy(image, requested, binding):
+    """Destructive only after staging succeeded. Read back every byte."""
+    path,dev,size,seq,head=binding
+    require(target_snapshot(requested)==binding,'target changed before replacement')
+    check_offline(path)
+    with RawReader(image) as src:
+        require(src.size==size,'staged image capacity differs from target')
+        # Linux O_EXCL on a block device refuses a claimed/mounted device.
+        fd=os.open(path,os.O_RDWR|os.O_EXCL|os.O_CLOEXEC)
+        try:
+            s=os.fstat(fd)
+            actual_size=struct.unpack('=Q',fcntl.ioctl(fd,GETSIZE,bytes(8)))[0]
+            require(stat.S_ISBLK(s.st_mode) and s.st_rdev==dev and
+                    actual_size==size and diskseq(dev)==seq and
+                    hashlib.sha256(os.pread(fd,0x10000,0)).hexdigest()==head and
+                    os.stat(requested).st_rdev==dev,'target changed before destructive write')
+            print('WARNING: replacing ALL bytes of '+path,file=sys.stderr,flush=True)
+            expected=hashlib.sha256()
+            for off in range(0,size,CHUNK):
+                data=src.read_at(off,min(CHUNK,size-off))
+                expected.update(data)
+                write_exact(fd,data,off)
+                if off%(1024**3)==0:
+                    print(f'Deploy {off/1024**3:.1f}/{size/1024**3:.1f} GiB',file=sys.stderr,flush=True)
+            os.fsync(fd)
+            if hasattr(os,'posix_fadvise'):
+                try:
+                    os.posix_fadvise(fd,0,0,os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+            actual=hashlib.sha256()
+            for off in range(0,size,CHUNK):
+                length=min(CHUNK,size-off)
+                data=os.pread(fd,length,off)
+                require(len(data)==length,'short device readback')
+                actual.update(data)
+                if off%(1024**3)==0:
+                    print(f'Verify device {off/1024**3:.1f}/{size/1024**3:.1f} GiB',file=sys.stderr,flush=True)
+            require(actual.digest()==expected.digest(),'device readback digest mismatch')
+            return expected.hexdigest()
+        finally:
+            os.close(fd)
+
+
+def restore_device(args):
+    from .titles import archives, command as title_command
+    # Direct restore chooses identity and placement from authoritative archives.
+    # Existing experimental manual overrides remain available on managed mounts.
+    require(not any(getattr(args,k,None) for k in
+                    ('resume','support_source','allow_cross_volume_identity',
+                     'package_identity_only','preserve_inode_identity','exact_placement','sanitize_bgft')),
+            'manual identity, placement, resume and BGFT overrides require a managed mount')
+    require(args.titles,'explicit title IDs required for direct drive restore')
+    selected=archives(args.source,args.titles,hash_payload=False)
+    ps4=[(p,m) for p,m in selected if m['title_id'].startswith('CUSA')]
+    ps5=[m['title_id'] for _,m in selected if m['title_id'].startswith('PPSA')]
+    require(len(ps4)<=1,'direct restore currently supports one PS4 title per operation')
+    require(not args.force or ps4,'--force requires a PS4 archive with a volume template')
+    expected=None
+    template=None
+    placement=None
+    if ps4:
+        path,archive=ps4[0]
+        binding=archive.get('volume_template')
+        require(binding and 'placement' in archive,
+                'PS4 archive lacks volume association; enrich from original source with backup --resume')
+        template=path.parent/'volume-templates'/binding['id']
+        _,manifest=vt.load_template(template)
+        expected=manifest['volume']
+        require(binding['id']==expected['header_sha256'] and
+                binding['content_sha256']==manifest['content']['sha256'],
+                'archive template association mismatch')
+        placement=archive['placement']
+        vt.check_archive(args.source,archive['title_id'],placement,expected)
+    master=read_master()
+    manager.check_state_dir()
+    requested=args.output
+    initial=target_snapshot(requested)
+    # Serialize direct restore operations for this device. Existing mount
+    # management additionally checks its registry and kernel attachments.
+    lock=manager.STATE/('.device-restore-'+str(initial[1])+'.lock')
+    with manager.file_lock(lock):
+        require(target_snapshot(requested)==initial,'target changed')
+        target=initial[0]
+        check_offline(target)
+        actual=None
+        invalid=None
+        with RawReader(target) as reader:
+            try:
+                actual=vt.describe(reader,master,empty=False)
+            except ValueError as exc:
+                invalid=str(exc)
+            if ps4 and compatible(actual,expected):
+                sb=read_aligned(reader,derive(reader,master),0x10000,8192)
+                check_bounds(archive,placement,actual['geometry'],
+                             struct.unpack_from('<q',sb,1080)[0])
+        action=decide(actual,expected,initial[2],args.force)
+        report=dict(target=target,bytes=initial[2],action=action,actual=actual,
+                    invalid_format=invalid,expected_header_sha256=expected['header_sha256'] if expected else None,
+                    titles=[m['title_id'] for _,m in selected])
+        if args.dry_run:
+            return dict(report,status='dry-run',validation='identity and bounds only; allocation conflicts checked during restore')
+        mp=Path(tempfile.mkdtemp(prefix='psstorage-device-mount-'))
+        try:
+            if action=='replace':
+                # No target writes until the entire original-lineage image is
+                # restored, read back, unmounted and identity-checked.
+                host=Path(args.work_dir or ps4[0][0].parent).resolve(strict=True)
+                require(host.is_dir(),'invalid host work directory')
+                stage=Path(tempfile.mkdtemp(prefix='.device-restore-',dir=host))
+                image=stage/'restore.img'
+                try:
+                    restored=vt.restore_image(template,args.source,image,mp,archive['title_id'],
+                                              placement,ps5,args.fuse_bin,master)
+                    digest=deploy(image,requested,initial)
+                    with RawReader(target) as reader:
+                        final=vt.describe(reader,master,empty=False)
+                    require(final==restored['volume'],'deployed volume metadata differs from staged image')
+                    image.unlink()
+                    stage.rmdir()
+                    return dict(report,status='restored-device',volume=final,
+                                image_sha256=digest,restores=restored['restores'],
+                                native_validation='required')
+                except BaseException:
+                    print('Replacement incomplete; staging directory retained at '+str(stage),
+                          file=sys.stderr)
+                    raise
+            require(target_snapshot(requested)==initial,'target changed before restore')
+            manager.mount(target,str(mp),args.fuse_bin,read_write=True,profile='ps5',allocator='sony')
+            restores=[]
+            try:
+                for titles,exact in (([archive['title_id']] if ps4 else [],True),(ps5,False)):
+                    if not titles:
+                        continue
+                    restores.append(title_command(argparse.Namespace(
+                        command='restore',source=args.source,output=str(mp),titles=titles,
+                        quiet=args.quiet,verbose=args.verbose,dry_run=False,readback=True,
+                        resume=False,checkpoint_mib=args.checkpoint_mib,support_source=None,
+                        sanitize_bgft=False,preserve_inode_identity=exact,
+                        allow_cross_volume_identity=False,package_identity_only=False,
+                        exact_placement=placement if exact else None)))
+            finally:
+                manager.unmount(str(mp))
+            with RawReader(target) as reader:
+                final=vt.describe(reader,master,empty=False)
+            require(compatible(final,actual),'target identity changed during restore')
+            return dict(report,status='restored-device',volume=final,restores=restores,
+                        native_validation='required')
+        finally:
+            if not manager.mounted(str(mp)) and not manager.record_path(str(mp)).exists():
+                mp.rmdir()
+            else:
+                print('Managed mount retained at '+str(mp),file=sys.stderr)

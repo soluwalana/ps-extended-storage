@@ -1478,6 +1478,11 @@ def command(args):
     if op=='verify':
         return verify(args.source,args.titles,progress=progress)
     if op=='restore':
+        from .device_restore import is_block_output, restore_device
+        if is_block_output(args.output):
+            return restore_device(args)
+        require(not any(getattr(args,k,None) for k in ('force','work_dir','fuse_bin')),
+                '--force, --work-dir and --fuse-bin require a block-device output')
         from . import mount as manager
         from contextlib import ExitStack
         with ExitStack() as stack:

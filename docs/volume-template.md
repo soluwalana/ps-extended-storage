@@ -154,3 +154,47 @@ non-payload metadata or residual non-package bytes; keep it private.
 This initial extractor is deliberately limited to the sampled 64 KiB / 8 KiB
 Sony geometry and current dense PS4 placement replay. The complete extraction
 and console restore from a populated source require native validation.
+
+
+## Direct drive restore and explicit replacement
+
+For automatically associated archives, the ordinary restore command now
+accepts an offline whole block device as --output, as well as the existing
+managed mountpoint. Use a stable /dev/disk/by-id path.
+
+    sudo --preserve-env=PS_DRIVE_KEY psstorage restore \
+        --source /mnt/devdrive/fuse-backups \
+        --output "$DEVICE" --dry-run CUSA00473
+
+The dry-run reads the header, clean capacity record and geometry, and checks
+the selected archive's identity and placement bounds. It does not mount or
+write the target and is not a complete allocation-conflict preflight.
+
+A compatible target is mounted and restored in place with automatic full PS4
+identity and placement, then optional PS5 titles normally, with readback and
+clean unmount. A wrong header, fs_id, incompatible geometry or invalid format
+fails without writes. For an intentionally disposable target:
+
+    sudo --preserve-env=PS_DRIVE_KEY psstorage restore \
+        --source /mnt/devdrive/fuse-backups \
+        --output "$DEVICE" --force \
+        --work-dir /mnt/devdrive CUSA00473
+
+**--force authorizes complete destruction of existing target contents when
+replacement is required.** It does not overwrite a compatible drive merely
+because force was supplied, bypass mount/partition/dependency checks, or
+bypass allocation conflicts. The tool first builds a complete restored image
+on host storage and verifies it using the normal image workflow. Only then
+does it open the same target exclusively, write the entire image including
+zero regions, flush, and read back its SHA-256. A failed stage is retained for
+diagnosis. The device must be a whole disk without dependent devices; the
+operator must select the correct physical disk. A write interrupted after
+deployment begins can leave the target unusable.
+
+The current prototype requires exact raw capacity for forced replacement.
+Different-capacity synthesis needs validated final-CG geometry, summary and
+inode-3 resizing (including the opaque tail); --force cannot override this.
+An independently validated compatible resized volume may be restored in place
+if the archive fits. PS5-only direct restores require an already formatted
+valid volume and do not use a PS4 template. One PS4 title per direct restore
+is supported. Manual overrides and resume remain available on managed mounts.

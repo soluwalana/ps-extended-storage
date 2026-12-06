@@ -62,6 +62,10 @@ def management(argv):
             a.add_argument('--preserve-inode-identity', action='store_true',
                            help='capture or restore exact native inode numbers and generations (automatic for managed PS4 backups)')
         if op == 'restore':
+            a.add_argument('--force', action='store_true',
+                           help='BLOCK DEVICE ONLY: replace an incompatible drive with the original verified PS4 template; destroys existing contents')
+            a.add_argument('--work-dir', help='host staging directory for forced block-device replacement')
+            a.add_argument('--fuse-bin', help='driver executable for direct block-device restore')
             a.add_argument('--exact-placement', metavar='PLAN',
                            help='experimental: replay native PS4 data and indirect block addresses from JSON; requires inode preservation and --readback; cross-volume requires package-only identity')
             a.add_argument('--package-identity-only', action='store_true',
