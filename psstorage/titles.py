@@ -20,7 +20,7 @@ from .progress import Progress, amount
 from .transfer import Journal, DEFAULT_INTERVAL, fingerprint, identity
 
 from .bgft import (Volume, PDB, TITLE, CONTENT, TASK_ID, TASK, TASK_REF,
-                   REF_FIELD, task_owner, require, sync_dir, MAX_PDB)
+                   REF_FIELD, task_owner, task_records, require, sync_dir, MAX_PDB)
 
 CHUNK = 16 * 1024 * 1024
 SCHEMA = 1
@@ -78,6 +78,8 @@ def discover(root):
     v = Volume(root)
     titles = {}
     warnings = []
+    orphan_tasks, unresolved_tasks = [], []
+    task_names, base_content = {}, {}
     for parent in APP_ROOTS:
         for rel in v.children(parent):
             title = rel_owner(rel)
@@ -103,37 +105,42 @@ def discover(root):
             m = CONTENT.fullmatch(rel.rsplit('/', 1)[1])
             if m:
                 row['content_ids'].append(m[0])
+                if parent in ('user/playgo/app','ps5/user/playgo/app'):
+                    base_content.setdefault(title,set()).add(m[0])
             row['total_bytes'] += sum(v.path(p).stat().st_size for p in v.files(rel))
     for parent in TASK_ROOTS:
         for rel in v.children(parent):
             try:
                 require(task_root(rel) == rel, 'unrecognized task ID')
-                paths = v.children(rel)
-                require({p.rsplit('/', 1)[1] for p in paths} == {'d0.pdb', 'd1.pdb'},
-                        'unrecognized task inventory')
-                records = [PDB.parse(read_small(v, p)) for p in paths]
-                owner, content = task_owner(records[0])
-                require(task_owner(records[1]) == (owner, content), 'conflicting task owners')
+                paths, records, (owner,content) = task_records(v,rel)
             except (ValueError, OSError) as exc:
                 warnings.append(f'unassociated task {rel}: {exc}')
+                unresolved_tasks.append(rel)
                 continue
             if owner not in titles:
                 warnings.append('orphan task: ' + rel)
+                orphan_tasks.append({'path':rel,'title_id':owner,'content_id':content})
                 continue
             row = titles[owner]
             row['transfer_tasks'].append(rel)
             row['content_ids'].append(content)
             row['total_bytes'] += sum(v.path(p).stat().st_size for p in paths)
-            names = records[0].values(0x69)
-            if len(names) == 1:
-                row['display_name'] = names[0].decode('utf-8', errors='replace')
+            for record in reversed(records):
+                names = record.values(0x69)
+                if len(names)==1:
+                    name = names[0].decode('utf-8',errors='replace').strip('\0 \t\r\n')
+                    if name:
+                        task_names.setdefault(owner,{}).setdefault(content,[]).append(name)
+                        break
     # PS5 application PDBs use a different field namespace from PS4.
     # Prefer the base application's d1, then d0; never use DLC display names.
     for row in titles.values():
         ps5 = row['platform'] == 'PS5'
         content_key, name_key = (0xf4241, 0xf424d) if ps5 else (0x74, 0x69)
-        app_dir = 'ps5/user/app/' + row['title_id']
+        app_dir = ('ps5/' if ps5 else '') + 'user/app/' + row['title_id']
         names_by_path = {}
+        ps4_candidates = []
+        base_ids = base_content.setdefault(row['title_id'],set())
         for root in row['roots']:
             for p in v.files(root):
                 if p.rsplit('/', 1)[1] not in ('d0.pdb', 'd1.pdb'):
@@ -144,12 +151,16 @@ def discover(root):
                 try:
                     parsed = PDB.parse(raw)
                     valid_identity = False
+                    matched = set()
                     for content in parsed.values(content_key):
                         value = content.decode('ascii')
                         m = CONTENT.fullmatch(value)
                         if m and m[1] == row['title_id']:
                             row['content_ids'].append(value)
                             valid_identity = True
+                            matched.add(value)
+                    if p.startswith(app_dir+'/'):
+                        base_ids.update(matched)
                     names = parsed.values(name_key)
                     if len(names) == 1:
                         name = names[0].decode('utf-8', errors='replace').strip()
@@ -159,20 +170,28 @@ def discover(root):
                                     names_by_path[p] = name
                                 elif not valid_identity:
                                     row['warnings'].append(f'{p}: missing or mismatched PS5 content identity')
-                        elif name and not row['display_name']:
-                            row['display_name'] = name
+                        elif name and matched and (p.startswith(app_dir+'/') or p.startswith('user/playgo/app/')):
+                            ps4_candidates.append((p,matched,name))
                 except (ValueError, UnicodeError) as exc:
                     row['warnings'].append(f'{p}: {exc}')
+        fallback = next((names[-1] for content,names in sorted(
+            task_names.get(row['title_id'],{}).items()) if content in base_ids),None)
         if ps5:
             row['display_name'] = (names_by_path.get(app_dir + '/d1.pdb')
                                    or names_by_path.get(app_dir + '/d0.pdb')
-                                   or row['display_name'])
+                                   or fallback)
+        else:
+            candidates = sorted(ps4_candidates,key=lambda x:(
+                not x[0].startswith(app_dir+'/'),not x[0].endswith('/d1.pdb'),x[0]))
+            row['display_name'] = next((name for _,ids,name in candidates if ids & base_ids),fallback)
         row['roots'].sort()
         row['transfer_tasks'].sort()
         row['content_ids'] = sorted(set(row['content_ids']))
         row['patch'] = any('/patch/' in p for p in row['roots'])
         row['dlc'] = any('/addcont' in p for p in row['roots'])
-    return {'titles': [titles[k] for k in sorted(titles)], 'warnings': sorted(set(warnings))}
+    return {'titles': [titles[k] for k in sorted(titles)], 'warnings': sorted(set(warnings)),
+            'orphan_tasks': sorted(orphan_tasks,key=lambda x:x['path']),
+            'unresolved_tasks': sorted(set(unresolved_tasks))}
 
 
 def package_entry(e):
@@ -647,7 +666,7 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
         # Check every selected package inventory before copying payloads.
         by_path = {e['path']: e for e in es}
         for rel, e in by_path.items():
-            if e['type'] == 'file' and rel.endswith(('/app.json', '/patch.json')):
+            if e['type'] == 'file' and e['role'] != 'transfer-evidence' and rel.endswith(('/app.json', '/patch.json')):
                 verify_package_json(rel, json.loads(read_small(v, rel)), by_path)
         existing = [out / name for name in (title, title + '.partial')
                     if os.path.lexists(out / name)]
@@ -843,7 +862,7 @@ def validate_entry(e, title, by_path):
     elif e['role'] == 'transfer-evidence':
         t = task_root(rel)
         require(t and (rel == t and e['type'] == 'directory' or
-                rel in (t+'/d0.pdb', t+'/d1.pdb') and e['type'] == 'file'),
+                str(Path(rel).parent) == t and e['type'] == 'file'),
                 'invalid transfer evidence path')
     else:
         require(e['type'] == 'directory' and rel_owner(rel) is None and task_root(rel) is None,
@@ -947,16 +966,14 @@ def verify_archive(path, expected_title=None, *, progress=None, hash_payload=Tru
             if hash_payload:
                 require(hash_file(p, progress=progress, label=rel, action='archive hash') == e['sha256'],
                         'archive integrity failure: ' + rel)
-            if rel.endswith('.pdb'):
+            if e['role'] != 'transfer-evidence' and rel.endswith('.pdb'):
                 raw = read_small(fs, rel)
                 require(hashlib.sha256(raw).hexdigest() == e['sha256'], 'archive metadata hash mismatch: ' + rel)
                 if raw:
-                    pdb = PDB.parse(raw)
-                    if e['role'] == 'transfer-evidence':
-                        require(task_owner(pdb)[0] == title, 'foreign BGFT task evidence')
+                    PDB.parse(raw)
                 else:
                     require(rel.endswith('/f0.pdb'), 'unexpected empty PDB')
-            if rel.endswith(('/app.json', '/patch.json')):
+            if e['role'] != 'transfer-evidence' and rel.endswith(('/app.json', '/patch.json')):
                 raw = read_small(fs, rel)
                 require(hashlib.sha256(raw).hexdigest() == e['sha256'], 'archive metadata hash mismatch: ' + rel)
                 data = json.loads(raw)
@@ -966,7 +983,7 @@ def verify_archive(path, expected_title=None, *, progress=None, hash_payload=Tru
                     crc = rel.rsplit('/', 1)[0] + '/app.crc'
                     require(crc in by_path and by_path[crc].get('sha256','').lower() ==
                             expected.lower(), 'app.crc digest mismatch')
-            if rel.endswith('.pbm.backup'):
+            if e['role'] != 'transfer-evidence' and rel.endswith('.pbm.backup'):
                 other = by_path.get(rel[:-7])
                 require(other and other.get('sha256') == e['sha256'], 'PBM backup mismatch')
     # Check directory entries too: no undeclared empty dirs or extra files.
@@ -988,8 +1005,15 @@ def verify_archive(path, expected_title=None, *, progress=None, hash_payload=Tru
                 e['path'].lower().endswith(('.pkg','.pfs')) for e in by_path.values()),
             'archive lacks application payload')
     for task in {task_root(p) for p,e in by_path.items() if e['role']=='transfer-evidence'}:
-        require(task and set(p for p in by_path if p.startswith(task+'/')) ==
-                {task+'/d0.pdb',task+'/d1.pdb'}, 'incomplete BGFT evidence pair')
+        require(task and by_path.get(task,{}).get('role') == 'transfer-evidence',
+                'missing BGFT evidence directory')
+        paths, records, (owner,_) = task_records(fs,task)
+        require(owner == title and all(by_path[p]['role']=='transfer-evidence' for p in paths),
+                'foreign BGFT task evidence')
+        for name,record in zip(('d0.pdb','d1.pdb'),records):
+            rel = task+'/'+name
+            require(hashlib.sha256(record.encode()).hexdigest()==by_path[rel]['sha256'],
+                    'archive BGFT metadata hash mismatch: '+rel)
     if progress and hash_payload:
         progress.finish_phase()
     return manifest
@@ -1241,11 +1265,10 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                                                      for p in pair),
                         'unplanned content in journal-owned BGFT task: ' + rel)
                 continue
-            require({p.rsplit('/',1)[1] for p in pair} == {'d0.pdb','d1.pdb'},
-                    'unknown existing BGFT task: ' + rel)
-            owners = [task_owner(PDB.parse(read_small(v,p))) for p in pair]
-            require(task_root(rel)==rel and owners[0]==owners[1] and owners[0][0] not in selected_ids
-                    and rel not in dirs, 'conflicting or ambiguous destination BGFT task: ' + rel)
+            require(task_root(rel)==rel,'unknown existing BGFT task: '+rel)
+            _,_,(owner,_) = task_records(v,rel)
+            require(owner not in selected_ids and rel not in dirs,
+                    'conflicting or ambiguous destination BGFT task: '+rel)
     require(owned_dirs <= dirs.keys() and journal.data['files'].keys() <= files.keys(),
             'journal paths outside restore plan')
     newdirs = {}
@@ -1339,7 +1362,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
         sync()
         def priority(item):
             rel,(fs,e,raw)=item
-            return (not rel.lower().endswith(('.pkg','.pfs')), 'hardlink_to' in e, rel)
+            return (rel not in placement_wires and not (e.get('hardlink_to') in placement_wires),
+                    not rel.lower().endswith(('.pkg','.pfs')), 'hardlink_to' in e, rel)
         expected={}
         if progress:
             progress.phase('restore copy + streaming SHA-256', sum(len(raw) if raw is not None else e['size']
