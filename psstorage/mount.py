@@ -159,7 +159,7 @@ def wait_for_fuse(path, state, timeout=300):
 def cleanup(path, state):
     """Release in reverse order. Retain recovery state on any error."""
     target = state['target']
-    current = mounted(target)
+    current = None if state.get('mapper_only') else mounted(target)
     if current:
         if current['id'] != state.get('mount_id'):
             raise RuntimeError(f'unrecognized mount at {target}; refusing to unmount')
@@ -168,7 +168,8 @@ def cleanup(path, state):
             raise RuntimeError(f'{target} is still mounted')
     state['mount_id'] = None
     save(path, state)
-    wait_for_fuse(path, state)
+    if not state.get('mapper_only'):
+        wait_for_fuse(path, state)
     # Only a successfully mounted, cleanly shut down Sony writer may publish
     # plaintext capacity accounting. Save the plan before closing the mapper
     # so a failed detach or raw update is retryable.
@@ -182,7 +183,12 @@ def cleanup(path, state):
         if state['capacity_update'] is None:
             print('Sony plaintext capacity record not recognized; leaving it unchanged.', file=sys.stderr)
     if state['mapped']:
-        if os.path.exists('/dev/mapper/' + state['name']):
+        mapper = '/dev/mapper/' + state['name']
+        if os.path.exists(mapper):
+            if state.get('mapper_only') and state.get('read_write'):
+                # Refuse dependent mounts before flushing/closing a raw writer.
+                check_block_write(mapper)
+                run('blockdev', '--flushbufs', mapper)
             run('cryptsetup', 'close', state['name'])
         state['mapped'] = False
         save(path, state)
@@ -240,7 +246,7 @@ def restore_journal(backing, binding):
     return JOURNALS / ('restore-' + key + '.json')
 
 
-def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False, profile=None, mount_timeout=None, allocator='default', writeback_mib=None, sync_writeback=False):
+def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False, profile=None, mount_timeout=None, allocator='default', writeback_mib=None, sync_writeback=False, mapper_only=False):
     if profile not in (None, 'ps5'):
         raise ValueError('unsupported filesystem profile')
     if allocator not in ('default', 'sony'):
@@ -259,14 +265,16 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
     target = os.path.realpath(target)
     with mount_locked(target):
         path = record_path(target)
-        if path.exists() or mounted(target):
+        if path.exists() or (not mapper_only and mounted(target)):
             raise RuntimeError('mountpoint already managed or mounted; inspect status first')
-        if not os.path.isdir(target) or os.listdir(target):
-            raise ValueError('mountpoint must be an existing empty directory')
-        fuse = shutil.which(fuse_bin or 'fuse-ufs') or (shutil.which('fuse-ufs-bin') if not fuse_bin else None)
-        if not fuse:
-            raise RuntimeError('fuse-ufs not found; specify --fuse-bin /path/to/fuse-ufs-bin')
-        for command in ('losetup', 'cryptsetup', 'umount'):
+        if not mapper_only:
+            if not os.path.isdir(target) or os.listdir(target):
+                raise ValueError('mountpoint must be an existing empty directory')
+            fuse = shutil.which(fuse_bin or 'fuse-ufs') or (shutil.which('fuse-ufs-bin') if not fuse_bin else None)
+            if not fuse:
+                raise RuntimeError('fuse-ufs not found; specify --fuse-bin /path/to/fuse-ufs-bin')
+        dependencies = ('losetup', 'cryptsetup', 'lsblk', 'blockdev') if mapper_only else ('losetup', 'cryptsetup', 'umount')
+        for command in dependencies:
             if not shutil.which(command):
                 raise RuntimeError(f'missing dependency: {command}')
         source_stat = os.stat(source)
@@ -293,7 +301,7 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
                 except FileNotFoundError:
                     # Another mount may have completed teardown.
                     continue
-                if read_write or other.get('read_write', False):
+                if mapper_only or other.get('mapper_only') or read_write or other.get('read_write', False):
                     try:
                         same = os.path.samefile(source, other['source'])
                         if is_block and not same:
@@ -306,6 +314,8 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
                         raise RuntimeError('source already managed; unmount it before sharing a writable backing')
             state = {'source': source, 'target': target, 'name': 'psstorage-' + uuid.uuid4().hex,
                      'loop': None, 'mapped': False, 'mount_id': None, 'read_write': read_write, 'profile': profile, 'allocator': allocator, 'writeback_mib': writeback_mib, 'sync_writeback': sync_writeback}
+            if mapper_only:
+                state['mapper_only'] = True
             save(path, state)
         try:
             with RawReader(source) as reader:
@@ -329,6 +339,10 @@ def mount(source, target, fuse_bin=None, allow_other=False, *, read_write=False,
             with RawReader(mapper) as reader:
                 if reader.read_at(SB_OFFSET + MAGIC_OFFSET, 4) != MAGIC.to_bytes(4, 'little'):
                     raise RuntimeError('mapped device superblock verification failed')
+            if mapper_only:
+                state['mapper'] = mapper
+                save(path, state)
+                return state
             mode = 'rw' if read_write else 'ro'
             opts = mode + ',nodev,nosuid,noexec' + (',allow_other' if allow_other else '')
             # Upstream uses FSName("fusefs"), Subtype("ufs"). Its daemon mode
@@ -405,7 +419,35 @@ def unmount(target):
         path = record_path(target)
         if not path.exists():
             raise ValueError(f'no managed mount at {target}')
-        cleanup(path, json.loads(path.read_text()))
+        state = json.loads(path.read_text())
+        if state.get('mapper_only'):
+            raise ValueError('use psstorage close for standalone mappings')
+        cleanup(path, state)
+
+
+def raw_target(source):
+    # A synthetic registry key, not a mountpoint or a real directory.
+    source = os.path.realpath(source)
+    return str(STATE / ('.raw-' + hashlib.sha256(os.fsencode(source)).hexdigest()))
+
+
+def open_mapping(source, *, read_write=False):
+    source = os.path.realpath(source)
+    return mount(source, raw_target(source), read_write=read_write,
+                 profile='ps5', mapper_only=True)
+
+
+def close_mapping(source):
+    source = os.path.realpath(source)
+    target = raw_target(source)
+    with mount_locked(target):
+        path = record_path(target)
+        if not path.exists():
+            raise ValueError(f'no managed standalone mapping for {source}')
+        state = json.loads(path.read_text())
+        if not state.get('mapper_only') or state['source'] != source:
+            raise ValueError('not the requested standalone mapping')
+        cleanup(path, state)
 
 
 def status():
@@ -416,7 +458,7 @@ def status():
                 state = json.loads(path.read_text())
             except FileNotFoundError:
                 continue
-            current = mounted(state['target'])
+            current = None if state.get('mapper_only') else mounted(state['target'])
             state['mounted'] = bool(current and current['id'] == state['mount_id'])
             state['mapper_present'] = os.path.exists('/dev/mapper/' + state['name'])
             records.append(state)
