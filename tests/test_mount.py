@@ -4,6 +4,56 @@ from pathlib import Path
 from unittest.mock import patch, call
 from psstorage import mount
 
+class CapacityTests(unittest.TestCase):
+    def test_z1_capacity_and_raw_sector_update(self):
+        import struct
+        from psstorage.extended import (capacity_counts, capacity_replacement,
+                                       prepare_capacity_update, apply_capacity_update,
+                                       CAPACITY_OFFSET, CAPACITY_LABEL)
+        from psstorage.block import RawReader
+        from psstorage.ufs import MAGIC, MAGIC_OFFSET, SB_OFFSET
+        sb = bytearray(8192)
+        for off, value in [(8, 16), (12, 24), (16, 32), (20, 864),
+                           (44, 144), (48, 65536), (52, 8192), (56, 8),
+                           (60, 8), (184, 26624), (188, 425984),
+                           (MAGIC_OFFSET, MAGIC)]:
+            struct.pack_into('<I', sb, off, value)
+        sb[209] = 1
+        for off, value in [(0x3f8, 6501126), (0x408, 36), (0x440, 60926194)]:
+            struct.pack_into('<q', sb, off, value)
+        size = 61048323 * 8192
+        counts = capacity_counts(sb, size)
+        self.assertEqual(counts, (386129502208, 499107381248, 426058088448))
+        raw = bytearray(512)
+        raw[:32] = CAPACITY_LABEL
+        struct.pack_into('<IIQQQ', raw, 0x20, 0, 3,
+                         459178655744, 499107381248, 499107241984)
+        raw[0x80:0x84] = b'test'
+        expected = bytearray(raw)
+        struct.pack_into('<QQQ', expected, 0x28, *counts)
+        self.assertEqual(capacity_replacement(raw, counts), expected)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'raw.img'
+            mapped = Path(tmp) / 'mapped.img'
+            for path, offset, payload in [(source, CAPACITY_OFFSET, raw),
+                                           (mapped, SB_OFFSET, sb)]:
+                with path.open('wb') as f:
+                    f.truncate(size)
+                    f.seek(offset)
+                    f.write(payload)
+            with RawReader(source) as a, RawReader(mapped) as b:
+                plan = prepare_capacity_update(a, b)
+            apply_capacity_update(source, plan)
+            apply_capacity_update(source, plan)  # retry is idempotent
+            with RawReader(source) as a:
+                self.assertEqual(a.read_at(CAPACITY_OFFSET, 512), expected)
+            with source.open('r+b') as f:
+                f.seek(CAPACITY_OFFSET + 0x80)
+                f.write(b'X')
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                apply_capacity_update(source, plan)
+
+
 class CleanupTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
