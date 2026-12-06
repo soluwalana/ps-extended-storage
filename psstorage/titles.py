@@ -30,6 +30,10 @@ NATIVE_INODE_V2 = 'user.psstorage.inode-v2'
 PACKAGE_HINT = 'user.psstorage.package-v1'
 NATIVE_DIRENT = 'user.psstorage.dirent-v1.'
 NATIVE_FIELDS = ('native_inode', 'native_dirent')
+NATIVE_IDENTITY = 'user.psstorage.identity-v1'
+CREATE_IDENTITY = 'user.psstorage.create-identity-v1'
+INODE_FREE = 'user.psstorage.inode-free-v1.'
+ARCHIVE_NATIVE_FIELDS = (*NATIVE_FIELDS, 'native_identity')
 ROOTS = tuple(prefix + suffix for prefix in ('', 'ps5/') for suffix in (
     'user/app', 'user/patch', 'user/addcont', 'user/addcont_nest',
     'user/appmeta', 'system_data/playgo', 'system_data/priv/appmeta',
@@ -236,7 +240,70 @@ def apply_native_dirent(path, entry):
                     bytes([entry['native_dirent']]), follow_symlinks=False)
 
 
-def entries(v, roots, *, native_required=False):
+def decode_native_identity(encoded):
+    require(isinstance(encoded, str), 'invalid native inode identity')
+    raw = base64.b64decode(encoded, validate=True)
+    require(len(raw) == 32, 'invalid native inode identity length')
+    _, _, ipg, fpg, fsize, iblkno, number, generation = struct.unpack('<8I', raw)
+    require(ipg > 0 and fpg > 0 and fsize > 0 and iblkno > 0 and
+            number > 3 and generation > 0, 'invalid native inode identity')
+    return raw
+
+
+def read_identity(path):
+    return os.getxattr(path, NATIVE_IDENTITY, follow_symlinks=False)
+
+
+def verify_identity(path, entry):
+    expected = decode_native_identity(entry['native_identity'])
+    require(read_identity(path) == expected, 'native inode identity mismatch: ' + entry['path'])
+
+
+def identity_preflight(v, dirs, files):
+    """Check the entire plan before any directory or payload is created."""
+    root = read_identity(v.root)
+    require(len(root) == 32, 'invalid destination filesystem identity')
+    planned = {**dirs, **{rel: e for rel, (_, e, _) in files.items()}}
+    owners = {}
+    for rel, e in planned.items():
+        require('native_identity' in e,
+                'archive lacks native identity: ' + rel +
+                '; back up again from the original Sony-written image with --preserve-inode-identity --resume')
+        raw = decode_native_identity(e['native_identity'])
+        require(raw[:24] == root[:24], 'filesystem identity or geometry differs: ' + rel)
+        number, generation = struct.unpack_from('<II', raw, 24)
+        canonical = e.get('hardlink_to', rel)
+        if canonical != rel:
+            require(canonical in planned and planned[canonical].get('native_identity') == e['native_identity'],
+                    'hardlink native identity differs: ' + rel)
+        require(number not in owners or owners[number] == canonical,
+                'multiple objects request inode ' + str(number) + ': ' + rel)
+        owners[number] = canonical
+        existing = v.path(rel, missing=True)
+        if existing is not None:
+            verify_identity(existing, e)
+        elif canonical == rel:
+            free = os.getxattr(v.root, INODE_FREE + str(number), follow_symlinks=False)
+            require(free == b'\x01', 'requested inode already allocated: ' + str(number) + ' for ' + rel)
+
+
+@contextmanager
+def exact_creation(path, entry, enabled):
+    # The synthetic xattr is a root-only, one-shot request bound to the
+    # parent and basename. It never becomes an on-disk extended attribute.
+    if not enabled or os.path.lexists(path):
+        yield
+        return
+    raw = decode_native_identity(entry['native_identity'])
+    os.setxattr(path.parent, CREATE_IDENTITY, raw + os.fsencode(path.name), follow_symlinks=False)
+    try:
+        yield
+        verify_identity(path, entry)
+    finally:
+        os.setxattr(path.parent, CREATE_IDENTITY, b'', follow_symlinks=False)
+
+
+def entries(v, roots, *, native_required=False, preserve_inode_identity=False):
     result = {}
     hardlinks = {}
     def walk(rel, role):
@@ -264,6 +331,9 @@ def entries(v, roots, *, native_required=False):
                     entry['hardlink_to'] = group[0]
                 group.append(rel)
         entry.update(read_native_attrs(p, entry, required=native_required))
+        if preserve_inode_identity:
+            entry['native_identity'] = base64.b64encode(read_identity(p)).decode('ascii')
+            decode_native_identity(entry['native_identity'])
         require(rel not in result, 'duplicate inventory path: ' + rel)
         result[rel] = entry
         if typ == 'directory' and role != 'parent':
@@ -444,12 +514,12 @@ def check_resume(v, path, title, es, *, progress=None):
     # Legacy archives can be enriched only after verifying their original
     # inventory and full source hashes. Never overwrite existing native evidence.
     def old_fields(entry):
-        return {k:v for k,v in stable_entry(entry).items() if k not in NATIVE_FIELDS}
+        return {k:v for k,v in stable_entry(entry).items() if k not in ARCHIVE_NATIVE_FIELDS}
     require([old_fields(e) for e in es] ==
             [old_fields(e) for e in manifest['entries']],
             'resume inventory differs from source: ' + title)
     for old, new in zip(manifest['entries'], es):
-        for k in NATIVE_FIELDS:
+        for k in ARCHIVE_NATIVE_FIELDS:
             if k not in old or k not in new:
                 continue
             if k == 'native_inode':
@@ -467,7 +537,7 @@ def check_resume(v, path, title, es, *, progress=None):
         progress.finish_phase()
     changed = False
     for old, new in zip(manifest['entries'], es):
-        for k in NATIVE_FIELDS:
+        for k in ARCHIVE_NATIVE_FIELDS:
             if k in new and (k not in old or
                              (k == 'native_inode' and len(decode_native_inode(new[k])) >
                               len(decode_native_inode(old[k])))):
@@ -479,7 +549,8 @@ def check_resume(v, path, title, es, *, progress=None):
 
 
 def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=None,
-           checkpoint=DEFAULT_INTERVAL, source_identity=None, native_required=False):
+           checkpoint=DEFAULT_INTERVAL, source_identity=None, native_required=False,
+           preserve_inode_identity=False):
     if progress:
         progress.log('backup: discovering titles and building source inventory')
     v = Volume(root)
@@ -489,7 +560,8 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
     chosen = select(inventory['titles'], titles)
     plans = [(row, entries(v, [(r, 'title') for r in row['roots']] +
                            [(r, 'transfer-evidence') for r in row['transfer_tasks']],
-                           native_required=native_required))
+                           native_required=native_required,
+                           preserve_inode_identity=preserve_inode_identity))
              for row in chosen]
     reused = {}
     journals = {}
@@ -537,7 +609,7 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
     require(total <= st.f_bavail * st.f_frsize, 'insufficient archive capacity')
     # One-time migration for a fully published v1 library. Never use this
     # shortcut for partial stages, new copies, or ordinary v2 resume.
-    if resume and legacy_library(out) and len(reused) == len(plans) and all(
+    if resume and not preserve_inode_identity and legacy_library(out) and len(reused) == len(plans) and all(
             reused[row['title_id']] == out / row['title_id'] and not native_required
             for row, _ in plans):
         if progress:
@@ -670,13 +742,16 @@ def validate_entry(e, title, by_path):
     if attrs is not None:
         for k, value in attrs.items():
             require(isinstance(k, str) and k and '\0' not in k, 'invalid xattr name')
-            require(k not in (NATIVE_INODE, NATIVE_INODE_V2, PACKAGE_HINT) and not k.startswith(NATIVE_DIRENT),
+            require(k not in (NATIVE_INODE, NATIVE_INODE_V2, PACKAGE_HINT, NATIVE_IDENTITY, CREATE_IDENTITY)
+                    and not k.startswith((NATIVE_DIRENT, INODE_FREE)),
                     'synthetic metadata must not be stored as a native xattr')
             base64.b64decode(value, validate=True)
     if 'native_inode' in e:
         native = decode_native_inode(e['native_inode'])
     else:
         native = None
+    if 'native_identity' in e:
+        decode_native_identity(e['native_identity'])
     if 'native_dirent' in e:
         require(native is not None and package_entry(e) and type(e['native_dirent']) is int and
                 e['native_dirent'] in (8, 136), 'invalid Sony package dirent metadata')
@@ -703,7 +778,7 @@ def validate_entry(e, title, by_path):
             target = by_path.get(e['hardlink_to'], {})
             require(target.get('type') == 'file' and target.get('role') == e['role'] and
                     'hardlink_to' not in target and all(target.get(k) == e.get(k) for k in
-                    ('sha256', 'size', 'mode', 'uid', 'gid', 'mtime_ns', 'xattrs', 'native_inode')),
+                    ('sha256', 'size', 'mode', 'uid', 'gid', 'mtime_ns', 'xattrs', 'native_inode', 'native_identity')),
                     'invalid hardlink relation')
     by_path[rel] = e
 
@@ -923,7 +998,7 @@ def set_attrs(path, entry):
 def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=None,
             readback=False, resume=False, checkpoint=DEFAULT_INTERVAL,
             journal_path=None, destination_identity=None, native_required=False, allocator='default',
-            sanitize_bgft=False):
+            sanitize_bgft=False, preserve_inode_identity=False):
     if progress:
         progress.log('restore: validating manifests and metadata; payload SHA-256 checked during copy')
     v = Volume(output)
@@ -949,6 +1024,9 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                     require(e['role']==dirs[rel]['role']=='parent' and
                             all(e[k]==dirs[rel][k] for k in ('mode','uid','gid','xattrs')),
                             'shared parent attributes conflict')
+                    if preserve_inode_identity:
+                        require(e.get('native_identity') == dirs[rel].get('native_identity'),
+                                'shared parent identity conflict: ' + rel)
                 else:
                     dirs[rel]=e
             else:
@@ -977,6 +1055,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     # Compatible with prior explicit preservation journals, never with
     # the old blanket sanitizer's journals.
     binding['preserve_bgft'] = True
+    if preserve_inode_identity:
+        binding['preserve_inode_identity'] = True
     if sanitize_bgft:
         binding['sanitize_bgft'] = 'magicka-referenced-v1'
     journal = Journal(journal_path, binding, resume=resume, interval=checkpoint, inspect=True)
@@ -1022,6 +1102,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
             require(not rel.lower().endswith(('.pkg','.pfs')) or
                     e['hardlink_to'].lower().endswith(('.pkg','.pfs')),
                     'payload hardlink target must be payload')
+    if preserve_inode_identity:
+        identity_preflight(v, dirs, files)
     # Conservative capacity bound, including fragment rounding, directories and
     # indirect blocks. The driver remains authoritative for actual ENOSPC.
     st = os.statvfs(v.root)
@@ -1044,6 +1126,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
               'detached_playgo_references': [],
               'preserve_bgft': not sanitize_bgft,
               'sanitize_bgft': sanitize_bgft,
+              'preserve_inode_identity': preserve_inode_identity,
               'restored_transfer_evidence': sorted(rel for rel,(_,e,_) in files.items()
                                                    if e['role']=='transfer-evidence'),
               'native_modrev_entries': sum(len(decode_native_inode(e['native_inode'])) == 48
@@ -1071,7 +1154,9 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
             progress.log(f'restore: creating {len(newdirs)} directories')
         for rel,e in sorted(newdirs.items(),key=lambda x:x[0].count('/')):
             if v.path(rel,missing=True) is None:
-                (v.root/rel).mkdir(mode=0o700)
+                path = v.root/rel
+                with exact_creation(path, e, preserve_inode_identity):
+                    path.mkdir(mode=0o700)
         sync()
         def priority(item):
             rel,(fs,e,raw)=item
@@ -1103,9 +1188,10 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                 expected[rel]=e['sha256']
             else:
                 digest=hashlib.sha256(raw).hexdigest() if raw is not None else e['sha256']
-                copy_file(fs.path(rel),path,digest,raw=raw,progress=progress,label=rel,readback=False,
-                          journal=journal,size=len(raw) if raw is not None else e['size'],sync=sync,
-                          prepare=lambda p: prepare_payload(p,e,allocator))
+                with exact_creation(path, e, preserve_inode_identity):
+                    copy_file(fs.path(rel),path,digest,raw=raw,progress=progress,label=rel,readback=False,
+                              journal=journal,size=len(raw) if raw is not None else e['size'],sync=sync,
+                              prepare=lambda p: prepare_payload(p,e,allocator))
                 require(path.stat().st_size == (len(raw) if raw is not None else e['size']),
                         'destination size mismatch: ' + rel)
                 set_attrs(path,e)
@@ -1145,6 +1231,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
         for rel,e in list(newdirs.items())+[(p,e) for p,(_,e,_) in files.items()]:
             p=v.path(rel)
             s=p.stat()
+            if preserve_inode_identity:
+                verify_identity(p, e)
             require((stat.S_IMODE(s.st_mode),s.st_uid,s.st_gid,s.st_mtime_ns)==
                     (e['mode'],e['uid'],e['gid'],e['mtime_ns']), 'restored attributes mismatch: '+rel)
             if e['xattrs'] is not None:
@@ -1209,7 +1297,8 @@ def command(args):
                            checkpoint=args.checkpoint_mib*1024**2,
                            journal_path=manager.restore_journal(flush.backing, flush.identity),
                            destination_identity=flush.identity,native_required=True,
-                           allocator=flush.allocator, sanitize_bgft=args.sanitize_bgft)
+                           allocator=flush.allocator, sanitize_bgft=args.sanitize_bgft,
+                           preserve_inode_identity=args.preserve_inode_identity)
     with managed(args.source) as (root,flush):
         if op=='list':
             return discover(root)
@@ -1224,4 +1313,4 @@ def command(args):
             return backup(root,args.output,args.titles,dry_run=args.dry_run,
                           resume=args.resume,progress=progress,
                           checkpoint=args.checkpoint_mib*1024**2,source_identity=flush.identity,
-                          native_required=True)
+                          native_required=True, preserve_inode_identity=args.preserve_inode_identity)
