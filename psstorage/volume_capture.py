@@ -153,6 +153,12 @@ class Layout:
                     'cylinder summary differs from CG')
             require(counts[2] == self.ipg-sum(x.bit_count() for x in ib),
                     'inode bitmap count mismatch')
+            full,tail = divmod(ndblk,FRAG)
+            nbfree = fb[:full].count(255)
+            nffree = sum(x.bit_count() for x in fb[:full]) - nbfree*FRAG
+            if tail:
+                nffree += (fb[full]&((1<<tail)-1)).bit_count()
+            require((nbfree,nffree)==(counts[1],counts[3]),'free fragment bitmap count mismatch')
             for i,v in enumerate(counts):
                 aggregate[i] += v
             self.maps.append((ndblk,fb,ib,counts))
@@ -364,7 +370,8 @@ def capture_stripped(root, backing, layout, desc, destination, roots, removed, m
     then publish only after clean unmount and a second ownership audit.
     """
     from . import mount as manager
-    from .titles import discover, read_identity, INODE_FREE
+    from .titles import discover, read_identity, INODE_FREE, TASK_ROOTS
+    from .bgft import Volume
     root = Path(root)
     destination = Path(destination)
     require(not os.path.lexists(destination),'template destination exists')
@@ -373,16 +380,24 @@ def capture_stripped(root, backing, layout, desc, destination, roots, removed, m
     try:
         with RawReader(backing) as raw, image.open('xb') as out:
             layout.skeleton(raw,out)
+            require(vt.describe(raw,master,empty=False)==desc and
+                    layout.reader.read_at(0x10000,8192)==layout.sb,
+                    'source changed during template copy')
         # Source identity must survive raw skeleton capture.
         with RawReader(image) as r:
             require(vt.describe(r,master,empty=False)==desc,'skeleton identity mismatch')
-        with tempfile.TemporaryDirectory(prefix='psstorage-template-mount-') as mp:
+        # Never recursively clean a mountpoint if shutdown fails.
+        mp = tempfile.mkdtemp(prefix='psstorage-template-mount-')
+        try:
             manager.mount(str(image),mp,fuse_bin,read_write=True,profile='ps5',allocator='sony')
             try:
                 require(read_identity(Path(mp))==read_identity(root),'clone root identity differs')
                 for rel in roots:
                     shutil.rmtree(Path(mp)/rel)
                 require(not discover(mp)['titles'],'title objects remain after extraction')
+                v = Volume(mp)
+                require(not any(v.children(parent) for parent in TASK_ROOTS),
+                        'unresolved BGFT tasks remain; cannot publish reusable template')
                 for ino in removed:
                     # Hardlinks extending beyond selected title roots are not
                     # supported for a stripped template.
@@ -390,6 +405,11 @@ def capture_stripped(root, backing, layout, desc, destination, roots, removed, m
                             'removed title inode remains allocated: '+str(ino))
             finally:
                 manager.unmount(mp)
+        finally:
+            if not manager.mounted(mp) and not manager.record_path(mp).exists():
+                Path(mp).rmdir()
+            else:
+                print('Managed extraction mount retained at '+mp,file=sys.stderr)
         # Re-open clean clone read-only, verify all allocation ownership and
         # ensure there is no data still referencing an omitted package extent.
         state = manager.open_mapping(str(image))
@@ -449,8 +469,8 @@ def association(root, output, inventory, plans, context, *, dry_run=False):
             manifest = vt.verify(destination,master)
             require(all(manifest['volume'][k]==desc[k] for k in ('geometry','fs_id','header_sha256')),
                     'existing template does not match source lineage')
-        roots,omit,removed = removal_plan(root,inventory)
-        layout = Layout(mapped,desc).scan(omit if not exists and not dry_run else set())
+        roots,omit,removed = removal_plan(root,inventory) if not exists and not dry_run else ([],set(),set())
+        layout = Layout(mapped,desc).scan(omit)
         result = {}
         for row,es in plans:
             title = row['title_id']
