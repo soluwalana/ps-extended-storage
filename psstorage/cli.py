@@ -16,6 +16,8 @@ def management(argv):
     from .extended import derive, inspect, read_master
     p = argparse.ArgumentParser(description='PlayStation extended storage (read-only by default)')
     sub = p.add_subparsers(dest='command', required=True)
+    from . import volume_template
+    volume_template.add_parser(sub)
     a = sub.add_parser('info', help='validate encrypted header and show UFS2 geometry')
     a.add_argument('source')
     a = sub.add_parser('mount', help='mount an image or block device (read-only by default)')
@@ -81,7 +83,9 @@ def management(argv):
         a.add_argument('--json', action='store_true', help='machine-readable output (default)')
     args = p.parse_args(argv)
     try:
-        if args.command == 'info':
+        if args.command == 'template':
+            result = volume_template.command(args)
+        elif args.command == 'info':
             with RawReader(args.source) as r:
                 result = inspect(r, derive(r, read_master()))
         elif args.command in ('open', 'unlock'):
@@ -123,10 +127,10 @@ def management(argv):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'open', 'unlock', 'close', 'lock', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore'):
+    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'open', 'unlock', 'close', 'lock', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore', 'template'):
         return management(sys.argv[1:])
     if len(sys.argv) == 1 or sys.argv[1] in ('-h', '--help'):
-        print('Management: psstorage {info,mount,status,umount,open,close,bgft-cleanup,list,backup,verify,restore} --help')
+        print('Management: psstorage {info,mount,status,umount,open,close,bgft-cleanup,list,backup,verify,restore,template} --help')
         print('Diagnostics: psstorage SOURCE {probe,sample} --help')
         if len(sys.argv) == 1:
             return

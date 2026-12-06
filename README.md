@@ -121,3 +121,7 @@ A PS5-formatted 4 TB USB extended storage image was successfully mounted manuall
 ## Contribution policy
 
 Do not commit keys, console identifiers, proprietary firmware, game content or raw personal drive images. Use synthetic fixtures. This project does not redistribute the helper scripts or upstream FUSE code. Project license remains undecided pending the owner's choice.
+
+### Experimental original-lineage PS4 volume templates
+
+See [volume-template prototype](docs/volume-template.md) for capture, verification, sparse instantiation and one-command image restoration. Requires a native empty image from the original lineage; no re-encryption or physical-device writes.
