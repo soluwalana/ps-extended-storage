@@ -892,7 +892,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                 if native_required and m['title_id'].startswith('CUSA') and package_entry(e):
                     require(all(k in e for k in NATIVE_FIELDS),
                             'legacy PS4 archive lacks native package metadata: ' + rel +
-                            '; enrich from original source with backup --resume or import-inode-metadata')
+                            '; re-extract from the original Sony-written source into a new backup library')
                 raw = prepared_pdb(fs,e)
                 if raw is not None:
                     modified.append(rel)
@@ -1106,121 +1106,11 @@ def managed(source, writable=False):
         check()
 
 
-def import_inode_metadata(source, output, titles=(), *, dry_run=False, allow_mtime_mismatch=False):
-    """Enrich legacy package manifests from independently captured native metadata.
-    No payload is copied or hashed. A different capture timestamp requires
-    explicit opt-in and an exact match of the captured package JSON digest.
-    """
-    source = Path(source)
-    raw = source.read_bytes()
-    data = json.loads(raw)
-    require(data.get('schema') == 1 and isinstance(data.get('titles'), dict),
-            'invalid native metadata evidence')
-    ids = sorted(set(titles) if titles else set(data['titles']))
-    require(ids and all(t in data['titles'] for t in ids), 'missing title evidence')
-    plans = []
-    for p,m in archives(output,ids,hash_payload=False):
-        rows = data['titles'][m['title_id']]
-        require(isinstance(rows,list), 'invalid title evidence')
-        by_path = {e['path']:e for e in rows}
-        require(len(by_path)==len(rows), 'duplicate evidence path')
-        payloads = [e for e in m['entries'] if e['role']=='title' and package_entry(e)]
-        require({e['path'] for e in payloads} == set(by_path),
-                'capture/manifest package inventory differs: '+m['title_id'])
-        mismatches = []
-        manifest_paths = {e['path']:e for e in m['entries']}
-        for e in payloads:
-            x = by_path[e['path']]
-            require(x['size']==e['size'], 'capture does not match archive size: '+e['path'])
-            if x['mtime_ns'] != e['mtime_ns']:
-                sidecar = e['path'].rsplit('.',1)[0]+'.json'
-                digest = x.get('package_json_sha256')
-                require(allow_mtime_mismatch and isinstance(digest,str) and
-                        manifest_paths.get(sidecar,{}).get('sha256')==digest,
-                        'capture mtime differs; require matching package JSON and --allow-mtime-mismatch: '+e['path'])
-                mismatches.append(e['path'])
-            for k in NATIVE_FIELDS:
-                require(k in x and (k not in e or e[k]==x[k]),
-                        'missing/conflicting native metadata: '+e['path'])
-                e[k]=x[k]
-        checked={}
-        for e in m['entries']:
-            validate_entry(e,m['title_id'],checked)
-        m['native_metadata_evidence']={'kind':'capture','sha256':hashlib.sha256(raw).hexdigest(),
-                                       'label':data.get('label'),'mtime_mismatches':mismatches}
-        plans.append((p,m,len(payloads)))
-    if not dry_run:
-        for p,m,_ in plans:
-            atomic_json(p/'manifest.json',m)
-    return {'status':'dry-run' if dry_run else 'native-metadata-imported',
-            'payload_verification':'not-repeated',
-            'titles':[{'title_id':m['title_id'],'packages':n,
-                       'mtime_mismatches':m['native_metadata_evidence']['mtime_mismatches']}
-                      for _,m,n in plans]}
-
-
-def apply_package_metadata(source, output, titles, *, sync, dry_run=False,
-                           inode_only=False, readback=False, progress=None):
-    """Controlled experiment on existing packages: patch format fields, not extents."""
-    require(titles, 'explicit title IDs required')
-    v = Volume(output)
-    plan = []
-    for p,m in archives(source,titles,hash_payload=False):
-        separate(p.resolve(),v.root)
-        require(p.stat().st_dev != v.dev, 'archive must be on separate host storage')
-        by_path = {e['path']:e for e in m['entries']}
-        for e in m['entries']:
-            if e['role']!='title' or not package_entry(e):
-                continue
-            rel=e['path']
-            require(all(k in e for k in NATIVE_FIELDS), 'missing package metadata: '+rel)
-            target=v.path(rel)
-            require(target.is_file() and target.stat().st_size==e['size'],
-                    'destination package size/type mismatch: '+rel)
-            sidecar=rel.rsplit('.',1)[0]+'.json'
-            require(sidecar in by_path and hash_file(v.path(sidecar))==by_path[sidecar]['sha256'],
-                    'destination package JSON mismatch: '+rel)
-            if readback:
-                require(hash_file(target,progress=progress,label=rel,action='destination hash')==e['sha256'],
-                        'destination package hash mismatch: '+rel)
-            before=os.getxattr(target,NATIVE_INODE,follow_symlinks=False)
-            require(len(before)==40,'invalid destination native inode metadata')
-            # Preserve destination birth/change times in this experiment.
-            raw=decode_native_inode(e['native_inode'])[:16]+before[16:]
-            plan.append((target,e,raw))
-    require(plan,'no existing packages selected')
-    if not dry_run:
-        for target,e,raw in plan:
-            os.setxattr(target,NATIVE_INODE,raw,follow_symlinks=False)
-            if not inode_only:
-                apply_native_dirent(target,e)
-        sync()
-        for target,e,raw in plan:
-            require(os.getxattr(target,NATIVE_INODE,follow_symlinks=False)==raw,
-                    'native inode readback mismatch: '+e['path'])
-            if not inode_only:
-                require(os.getxattr(target.parent,NATIVE_DIRENT+target.name,follow_symlinks=False)==bytes([e['native_dirent']]),
-                        'native dirent readback mismatch: '+e['path'])
-    return {'status':'dry-run' if dry_run else 'package-metadata-applied',
-            'packages':[e['path'] for _,e,_ in plan],
-            'dirent_updated':not inode_only,'allocation_relocated':False,
-            'payload_verification':'sha256' if readback else 'size-and-package-json'}
-
-
 def command(args):
     op=args.command
     progress = None if op=='list' or getattr(args, 'quiet', False) else Progress(verbose=getattr(args, 'verbose', False))
     if op=='verify':
         return verify(args.source,args.titles,progress=progress)
-    if op=='import-inode-metadata':
-        from . import mount as manager
-        with manager.backup_locked(args.output):
-            return import_inode_metadata(args.source,args.output,args.titles,dry_run=args.dry_run,
-                                         allow_mtime_mismatch=args.allow_mtime_mismatch)
-    if op=='apply-package-metadata':
-        with managed(args.output,writable=True) as (root,flush):
-            return apply_package_metadata(args.source,root,args.titles,sync=flush,dry_run=args.dry_run,
-                                          inode_only=args.inode_only,readback=args.readback,progress=progress)
     if op=='restore':
         from . import mount as manager
         with managed(args.output,writable=True) as (root,flush):

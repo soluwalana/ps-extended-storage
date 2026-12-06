@@ -35,20 +35,6 @@ def management(argv):
     a.add_argument('--apply', action='store_true', help='write changes to disposable image')
     a.add_argument('--destination-verified', action='store_true', help='confirm destination was independently verified and flushed')
     a.add_argument('--evidence-dir', help='new host directory for original PDB evidence')
-    a = sub.add_parser('import-inode-metadata', help='enrich legacy package manifests from native capture evidence')
-    a.add_argument('--source', required=True, help='native package metadata JSON')
-    a.add_argument('--output', required=True, help='existing archive library')
-    a.add_argument('titles', nargs='*')
-    a.add_argument('--dry-run', action='store_true')
-    a.add_argument('--allow-mtime-mismatch', action='store_true',
-                   help='allow different native capture timestamps only with matching package JSON hash')
-    a = sub.add_parser('apply-package-metadata', help='patch existing package inode/dirent fields without relocating payload')
-    a.add_argument('--source', required=True, help='enriched archive library')
-    a.add_argument('--output', required=True, help='managed writable SonyUFS mount')
-    a.add_argument('titles', nargs='+')
-    a.add_argument('--dry-run', action='store_true')
-    a.add_argument('--inode-only', action='store_true', help='leave directory type byte unchanged')
-    a.add_argument('--readback', action='store_true', help='verify existing package SHA-256 before any edits')
     for op in ('list', 'backup', 'verify', 'restore'):
         a = sub.add_parser(op, help=op + ' title archives')
         a.add_argument('--source', required=True)
@@ -80,7 +66,7 @@ def management(argv):
             result = manager.mount(args.source, args.target, args.fuse_bin, args.allow_other,
                                    read_write=args.read_write, **({'profile': args.profile} if args.profile else {}),
                                    **({'mount_timeout': args.mount_timeout} if args.mount_timeout is not None else {}))
-        elif args.command in ('list', 'backup', 'verify', 'restore', 'import-inode-metadata', 'apply-package-metadata'):
+        elif args.command in ('list', 'backup', 'verify', 'restore'):
             from .titles import command
             result = command(args)
         elif args.command == 'bgft-cleanup':
@@ -101,10 +87,10 @@ def management(argv):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore', 'import-inode-metadata', 'apply-package-metadata'):
+    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore'):
         return management(sys.argv[1:])
     if len(sys.argv) == 1 or sys.argv[1] in ('-h', '--help'):
-        print('Management: psstorage {info,mount,status,umount,bgft-cleanup,list,backup,verify,restore,import-inode-metadata,apply-package-metadata} --help')
+        print('Management: psstorage {info,mount,status,umount,bgft-cleanup,list,backup,verify,restore} --help')
         print('Diagnostics: psstorage SOURCE {probe,sample} --help')
         if len(sys.argv) == 1:
             return
