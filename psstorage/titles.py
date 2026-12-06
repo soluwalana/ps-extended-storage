@@ -1017,7 +1017,8 @@ def set_attrs(path, entry):
 def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=None,
             readback=False, resume=False, checkpoint=DEFAULT_INTERVAL,
             journal_path=None, destination_identity=None, native_required=False, allocator='default',
-            sanitize_bgft=False, preserve_inode_identity=False, support_source=None):
+            sanitize_bgft=False, preserve_inode_identity=False, support_source=None,
+            reserved_plan=None, finalize_reserved=None):
     if progress:
         progress.log('restore: validating manifests and metadata; payload SHA-256 checked during copy')
     v = Volume(output)
@@ -1097,6 +1098,9 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
         binding['preserve_inode_identity'] = True
     if support_source is not None:
         binding['support_dirs'] = fingerprint([stable_entry(e) for e in supplemental])
+    if reserved_plan is not None:
+        require(finalize_reserved is not None, 'reserved replay requires managed finalization')
+        binding['reserved_field'] = reserved_plan['source_hex']
     if sanitize_bgft:
         binding['sanitize_bgft'] = 'magicka-referenced-v1'
     journal = Journal(journal_path, binding, resume=resume, interval=checkpoint, inspect=True)
@@ -1182,6 +1186,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     if support_source is not None:
         report['support_directories'] = sorted(e['path'] for e in supplemental
                                                if e['path'] in PS4_SUPPORT_DIRS)
+    if reserved_plan is not None:
+        report['reserved_field'] = reserved_plan
     if dry_run:
         return {**report, 'status':'dry-run'}
     require(sync is not None, 'restore requires a filesystem flush callback')
@@ -1290,6 +1296,12 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                         'restored Sony dirent mismatch: '+rel)
         # Archived transfer tasks are preserved except opt-in Magicka referenced pairs.
         # Existing unrelated registrations remain untouched.
+        if reserved_plan is not None:
+            if progress:
+                progress.log('restore: clean shutdown and experimental reserved field replay')
+            finalize_reserved()
+            report['reserved_field'] = {**reserved_plan, 'verified': True}
+            report['destination_unmounted'] = True
         if progress:
             progress.log('restore complete; native validation required')
         journal.remove()
@@ -1323,8 +1335,19 @@ def managed(source, writable=False):
         flush.backing = Path(state['source']).resolve(strict=True)
         flush.identity = identity(flush.backing)
         flush.allocator = state.get('allocator', 'default')
+        flush.mapper = Path('/dev/mapper') / state['name']
+        flush.read_only = not state['read_write'] and 'ro' in check()['options']
+        finalized = False
+        def finalize(callback):
+            nonlocal finalized
+            require(writable and not finalized, 'invalid managed finalization')
+            check()
+            manager.cleanup(manager.record_path(root), state, after_shutdown=callback)
+            finalized = True
+        flush.finalize = finalize
         yield root,flush
-        check()
+        if not finalized:
+            check()
 
 
 def command(args):
@@ -1337,18 +1360,45 @@ def command(args):
         from contextlib import ExitStack
         with ExitStack() as stack:
             support_root = None
+            support_flush = None
+            require(not args.preserve_reserved_field or
+                    (args.support_source and args.preserve_inode_identity),
+                    '--preserve-reserved-field requires --support-source and --preserve-inode-identity')
             if args.support_source:
                 require(Path(args.support_source).resolve() != Path(args.output).resolve(),
                         'support source must differ from destination')
-                support_root, _ = stack.enter_context(managed(args.support_source))
+                support_root, support_flush = stack.enter_context(managed(args.support_source))
             root, flush = stack.enter_context(managed(args.output,writable=True))
+            reserved_plan = finalize_reserved = None
+            if args.preserve_reserved_field:
+                from .extended import (reserved_sector, reserved_replacement,
+                                       replay_reserved_sector, RESERVED_FIELD_START,
+                                       RESERVED_FIELD_END, SECTOR)
+                from .block import RawReader
+                require(support_flush.read_only, 'reserved field source must be mounted read-only')
+                require(read_identity(support_root)[:24] == read_identity(root)[:24],
+                        'reserved field filesystem identity mismatch')
+                with RawReader(support_flush.backing) as a, RawReader(flush.backing) as b:
+                    require(a.size == b.size and a.read_at(0, SECTOR) == b.read_at(0, SECTOR),
+                            'reserved field encrypted volume header mismatch')
+                source_sector = reserved_sector(support_flush.mapper)
+                original = reserved_sector(flush.mapper)
+                replacement = reserved_replacement(source_sector, original)
+                a, b = RESERVED_FIELD_START, RESERVED_FIELD_END
+                reserved_plan = {'offset': '0x6020', 'length': b-a,
+                                 'source_hex': source_sector[a:b].hex(),
+                                 'destination_before_hex': original[a:b].hex(),
+                                 'unmount_after_restore': True}
+                def finalize_reserved():
+                    flush.finalize(lambda: replay_reserved_sector(flush.mapper, original, replacement))
             return restore(args.source,root,args.titles,dry_run=args.dry_run,sync=flush,
                            progress=progress,readback=args.readback,resume=args.resume,
                            checkpoint=args.checkpoint_mib*1024**2,
                            journal_path=manager.restore_journal(flush.backing, flush.identity),
                            destination_identity=flush.identity,native_required=True,
                            allocator=flush.allocator, sanitize_bgft=args.sanitize_bgft,
-                           preserve_inode_identity=args.preserve_inode_identity, support_source=support_root)
+                           preserve_inode_identity=args.preserve_inode_identity, support_source=support_root,
+                           reserved_plan=reserved_plan, finalize_reserved=finalize_reserved)
     with managed(args.source) as (root,flush):
         if op=='list':
             return discover(root)
