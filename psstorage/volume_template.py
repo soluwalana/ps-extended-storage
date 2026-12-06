@@ -237,7 +237,8 @@ def check_archive(source, title, placement, volume):
 
 
 def restore_image(template, source, output, mountpoint, title, placement, ps5_titles,
-                  fuse_bin, master, *, target_size=None, experiment_modulo=False):
+                  fuse_bin, master, *, target_size=None, experiment_modulo=False,
+                  support_relocation=None):
     """One exact PS4 title followed by optional portable PS5 titles.
 
     Keep any failed work image for diagnosis. A failed restore never returns
@@ -274,6 +275,21 @@ def restore_image(template, source, output, mountpoint, title, placement, ps5_ti
     manager.check_state_dir()
     clone = instantiate(template, output, master)
     resize_report=None
+    support_rows=[]
+    support_report=[]
+    if support_relocation:
+        from .support_relocation import remove_from_clone
+        from .volume_resize import target_geometry
+        require(experiment_modulo and target_size is not None and
+                target_size<clone['volume']['geometry']['size_bytes'],
+                'support relocation requires experimental shrink')
+        newg,_=target_geometry(clone['volume']['geometry'],target_size)
+        manager.mount(str(output),str(mountpoint),fuse_bin,
+                      read_write=True,profile='ps5',allocator='sony')
+        try:
+            support_rows=remove_from_clone(mountpoint,archive,newg,support_relocation)
+        finally:
+            manager.unmount(str(mountpoint))
     if target_size is not None and target_size!=clone['volume']['geometry']['size_bytes']:
         from .volume_resize import shrink_image
         if not isinstance(placement,dict):
@@ -298,6 +314,9 @@ def restore_image(template, source, output, mountpoint, title, placement, ps5_ti
                       read_write=True, profile='ps5', allocator='sony')
         try:
             reports.append(restore_batch([title], True))
+            if support_rows:
+                from .support_relocation import recreate
+                support_report=recreate(mountpoint,support_rows,clone['volume']['geometry'])
             if ps5_titles:
                 reports.append(restore_batch(ps5_titles, False))
         finally:
@@ -310,7 +329,8 @@ def restore_image(template, source, output, mountpoint, title, placement, ps5_ti
         print('Incomplete work image retained; do not deploy: ' + str(output), file=sys.stderr)
         raise
     return {'status': 'restored-image', 'image': str(output),
-            'volume': final, 'restores': reports, 'resize':resize_report, 'native_validation': 'required'}
+            'volume': final, 'restores': reports, 'resize':resize_report,
+            'support_relocation':support_report, 'native_validation': 'required'}
 
 
 def add_parser(sub):
