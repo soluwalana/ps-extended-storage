@@ -226,6 +226,19 @@ class WriteGuardTests(unittest.TestCase):
             m.assert_called_once_with('/image', '/target', None, False, read_write=False,
                                       profile='ps5', mount_timeout=300.0)
 
+    def test_writeback_cli(self):
+        from psstorage.cli import management
+        with patch.object(mount, 'mount', return_value={}) as m:
+            management(['mount', '/image', '/target', '--rw', '--profile', 'ps5',
+                        '--writeback-mib', '512', '--sync-writeback'])
+            m.assert_called_once_with('/image', '/target', None, False, read_write=True,
+                                      profile='ps5', writeback_mib=512, sync_writeback=True)
+        with self.assertRaisesRegex(ValueError, 'requires'):
+            mount.mount('/image', '/target', writeback_mib=512)
+        for size in (-1, 4097):
+            with self.assertRaisesRegex(ValueError, 'epoch'):
+                mount.mount('/image', '/target', read_write=True, writeback_mib=size)
+
     def test_sony_allocator_cli(self):
         from psstorage.cli import management
         with patch.object(mount, 'mount', return_value={}) as m:
