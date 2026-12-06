@@ -54,6 +54,8 @@ def management(argv):
             a.add_argument('--preserve-inode-identity', action='store_true',
                            help='experimental: capture or restore exact native inode numbers and generations')
         if op == 'restore':
+            a.add_argument('--preserve-reserved-field', action='store_true',
+                           help='experimental: replay 32 bytes at 0x6020 from --support-source after clean shutdown; unmounts destination')
             a.add_argument('--support-source', help='original managed PS4 source mount for exact support directory metadata; requires --preserve-inode-identity')
             a.add_argument('--resume', action='store_true', help='continue a journaled restore on the same backing storage')
             a.add_argument('--readback', action='store_true', help='also hash destination files once after flushing')
