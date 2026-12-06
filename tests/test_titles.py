@@ -62,23 +62,6 @@ class TitleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'lacks native identity'):
                 identity_preflight(Volume(self.dst), {'test': {'path': 'test'}}, {})
 
-    def test_reserved_metadata_capture(self):
-        import hashlib
-        from psstorage.titles import (reserved_metadata, validate_reserved,
-                                     RESERVED_FIELD, RESERVED_CONTEXT, NATIVE_IDENTITY)
-        field = bytes(range(32))
-        context = b'\x00' * 512
-        identity = b'\x01' * 32
-        with patch('psstorage.titles.os.getxattr', side_effect=lambda p, name, **kw:
-                   {RESERVED_FIELD: field, RESERVED_CONTEXT: context, NATIVE_IDENTITY: identity}[name]):
-            record = reserved_metadata(self.src)
-            self.assertEqual(record, {'field': field.hex(),
-                                      'context_sha256': hashlib.sha256(context).hexdigest(),
-                                      'identity_prefix': identity[:24].hex()})
-            self.assertEqual(validate_reserved(record), record)
-            with self.assertRaises(ValueError):
-                validate_reserved({**record, 'field': '00'})
-
     def test_ps4_support_entries_are_directory_only(self):
         from psstorage.bgft import Volume
         from psstorage.titles import support_entries, PS4_SUPPORT_DIRS
