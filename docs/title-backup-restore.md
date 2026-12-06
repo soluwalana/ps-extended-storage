@@ -57,8 +57,8 @@ also works. Preflight validates manifest structure, inventory, file sizes,
 small parsed metadata hashes and semantics, destination conflicts and
 conservative space/inode requirements. Large payloads are not hashed in
 preflight. Each copied file is streamed once, compared against its archived
-SHA-256, and fsynced. Transformed PDBs are checked against the archived
-original digest before rewriting. Writes use exclusive file creation and
+SHA-256, and fsynced. PDBs are never rewritten by restore.
+Writes use exclusive file creation and
 package-first ordering. By default no destination payload readback is done;
 use `restore --readback` for one additional post-flush destination hash pass.
 Streaming verification detects corrupt source bytes during copying but does
@@ -71,16 +71,18 @@ metadata verification after unmount before any native testing.
 
 ### BGFT policy
 
-Archive original transfer task PDBs without alteration. Restore does
-not replay task directories. Remove only the known single task-path
-field from PS4 PlayGo version-1 PDBs, recomputing CRC32C, preserving
-other fields and archived originals. Unknown reference forms fail
-preflight. Existing destination tasks for selected titles block
-restore. This avoids replaying transfer logs (SG and SH evidence).
-Native recognition of restored installed titles without BGFT tasks
-remains an experimental validation requirement. Valid unrelated tasks
-are not removed. The separate bgft-cleanup finalizer is for completed
-moves, not copy-only backup.
+Archive and restore original BGFT task PDBs and PlayGo files without
+alteration by default. `--preserve-bgft` is an explicit alias for the
+default. `--sanitize-bgft` omits only the SH1 task directory
+`user/bgft/task/10000001` for CUSA02421, and only if both archived
+PDBs match the exact sizes and SHA-256 fingerprints recorded in the SH
+injection tool. A reused task ID or different payload is preserved.
+No PlayGo references are stripped, no CRCs recomputed, and no unrelated
+task is removed. Existing destination task conflicts still block restore.
+The policy is bound to the restore journal; old blanket-sanitization
+journals cannot be resumed with the new policy. The separate
+bgft-cleanup finalizer remains for completed moves, not copy-only backup.
+Native recognition remains an experimental validation requirement.
 
 Sony allocation accounting and durable unmount are the Rust driver's
 responsibility. This Python implementation does not write raw inode 3
@@ -194,4 +196,4 @@ Writable mounts require the updated foreground FUSE3 driver. The manager records
 
 ### Native modification revision and optional BGFT preservation
 
-New managed backups use `user.psstorage.inode-v2`, which appends the native 64-bit `modrev` to the original 40-byte metadata. PS4 package restores require v2; re-extract from the original Sony-written source, or use verified `backup --resume` enrichment if the original inventory and bytes match. Generation numbers and block pointers are not copied. `restore --preserve-bgft` copies the verified archived BGFT task pairs with original PlayGo PDB bytes, rather than stripping their references. The default remains the previous sanitized restore. Task ID conflicts are rejected, not remapped or overwritten. The option is bound to the resume journal. It does not synthesize missing task data or copy tasks absent from the selected archives. Native validation is required.
+New managed backups use `user.psstorage.inode-v2`, which appends the native 64-bit `modrev` to the original 40-byte metadata. PS4 package restores require v2; re-extract from the original Sony-written source, or use verified `backup --resume` enrichment if the original inventory and bytes match. Generation numbers and block pointers are not copied. Restore preserves BGFT task pairs and original PlayGo PDB bytes by default. `--sanitize-bgft` is limited to the exact SH1 pair described above. Task ID conflicts are rejected, not remapped or overwritten. The option is bound to the resume journal. It does not synthesize missing task data or copy tasks absent from the selected archives. Native validation is required.

@@ -266,10 +266,10 @@ class TitleTests(unittest.TestCase):
         self.assertEqual(result['status'],'restored')
         self.assertEqual((self.dst/'user/app'/MAG/'app.pkg').read_bytes(),b'opaque-payload')
         self.assertEqual((self.dst/'ps5/user/app'/PS5/'app.pkg').read_bytes(),b'ps5')
-        self.assertFalse((self.dst/TASK).exists())
+        self.assertTrue((self.dst/TASK).exists())
         self.assertTrue((self.out/MAG/'filesystem'/TASK/'d0.pdb').exists())
-        self.assertEqual(PDB.parse((self.dst/PLAY).read_bytes()).fields,((1,b'opaque'),))
-        self.assertEqual(len(result['detached_playgo_references']),1)
+        self.assertEqual((self.dst/PLAY).read_bytes(),(self.src/PLAY).read_bytes())
+        self.assertEqual(result['detached_playgo_references'],[])
 
     def test_preserve_bgft_restores_original_task_and_playgo(self):
         from psstorage import titles
@@ -277,11 +277,46 @@ class TitleTests(unittest.TestCase):
                 None if msg in ('backup must be on separate host storage',
                                  'archive must be on separate host storage') else original_require(ok,msg)):
             backup(self.src, self.out, [MAG])
-            report = restore(self.out, self.dst, [MAG], sync=lambda: None,
-                             preserve_bgft=True)
+            report = restore(self.out, self.dst, [MAG], sync=lambda: None)
         self.assertTrue(report['preserve_bgft'])
         self.assertEqual(report['detached_playgo_references'], [])
         for rel in (PLAY, TASK+'/d0.pdb', TASK+'/d1.pdb'):
+            self.assertEqual((self.dst/rel).read_bytes(), (self.src/rel).read_bytes())
+
+    def test_sanitize_bgft_preserves_reused_task_id(self):
+        from psstorage import titles
+        with patch.object(titles, 'require', side_effect=lambda ok,msg:
+                None if msg in ('backup must be on separate host storage',
+                                 'archive must be on separate host storage') else original_require(ok,msg)):
+            backup(self.src, self.out, [MAG])
+            report = restore(self.out, self.dst, [MAG], sync=lambda: None, sanitize_bgft=True)
+        self.assertEqual(report['omitted_transfer_evidence'], [])
+        for rel in (PLAY, TASK+'/d0.pdb', TASK+'/d1.pdb'):
+            self.assertEqual((self.dst/rel).read_bytes(), (self.src/rel).read_bytes())
+
+    def test_sanitize_bgft_excludes_only_exact_sh1_pair(self):
+        import hashlib
+        from psstorage import titles
+        # Use synthetic PDBs with test-only fingerprints; production hashes
+        # are pinned to the actual SH1 evidence.
+        fingerprints = {}
+        for name in ('d0.pdb', 'd1.pdb'):
+            raw = (self.src/TASK/name).read_bytes()
+            fingerprints[name] = (len(raw), hashlib.sha256(raw).hexdigest())
+        unrelated = 'user/bgft/task/10000002'
+        for name in ('d0.pdb', 'd1.pdb'):
+            self.put(unrelated+'/'+name, (self.src/TASK/name).read_bytes())
+        with patch.object(titles, 'SH1_FILES', fingerprints), \
+             patch.object(titles, 'require', side_effect=lambda ok,msg:
+                None if msg in ('backup must be on separate host storage',
+                                 'archive must be on separate host storage') else original_require(ok,msg)):
+            backup(self.src, self.out, [MAG])
+            report = restore(self.out, self.dst, [MAG], sync=lambda: None, sanitize_bgft=True)
+        self.assertFalse((self.dst/TASK).exists())
+        self.assertEqual(set(report['omitted_transfer_evidence']),
+                         {TASK, TASK+'/d0.pdb', TASK+'/d1.pdb'})
+        self.assertEqual(report['detached_playgo_references'], [])
+        for rel in (PLAY, unrelated+'/d0.pdb', unrelated+'/d1.pdb'):
             self.assertEqual((self.dst/rel).read_bytes(), (self.src/rel).read_bytes())
 
     def test_native_revision_versioned_metadata(self):

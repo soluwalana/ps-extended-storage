@@ -858,27 +858,36 @@ def verify(source, titles=(), *, progress=None):
         for _,m in archives(source,titles,progress=progress)]}
 
 
-def prepared_pdb(fs, e):
-    """Never replay transfer-task registrations. Only detach known PS4 refs."""
-    rel = e['path']
-    if not rel.endswith('.pdb') or not e['size']:
-        return None
-    raw = read_small(fs, rel)
-    require(hashlib.sha256(raw).hexdigest() == e['sha256'], 'archive metadata hash mismatch: ' + rel)
-    pdb = PDB.parse(raw)
-    refs = pdb.values(REF_FIELD)
-    require(not any(TASK_REF in value and key != REF_FIELD for key,value in pdb.fields),
-            'unsupported embedded task reference: ' + rel)
-    if not refs:
-        return None
-    parts = rel.split('/')
-    require(len(parts)==6 and parts[:3]==['user','playgo','app'] and
-            CONTENT.fullmatch(parts[3]) and parts[4]=='00' and parts[5] in ('d0.pdb','d1.pdb')
-            and len(refs)==1 and refs[0].startswith(TASK_REF) and
-            TASK_ID.fullmatch(refs[0][len(TASK_REF):].decode('ascii')),
-            'unsupported transfer reference: ' + rel)
-    require('hardlink_to' not in e and not e['xattrs'], 'cannot rewrite linked/extended PDB')
-    return pdb.without_reference(refs[0])
+# Exact SG2 task replayed in SH1; see fuse-ufs/scripts/ps5-bgft-injection.py.
+SH1_TASK = 'user/bgft/task/10000001'
+SH1_TITLE = 'CUSA02421'
+SH1_FILES = {
+    'd0.pdb': (2165, '72cad893dc1d75c80da1a8f2f123fd7882bc4306c9bacd34b3c36ffc14fc48fe'),
+    'd1.pdb': (369, '55ec048bf9caf0be8239245011a30c285ff73253b0f5c0f28199919705d2e6a1'),
+}
+
+
+def sh1_omissions(manifest, fs):
+    """Exclude only the exact two-file SH1 task, never a reused task ID."""
+    if manifest['title_id'] != SH1_TITLE:
+        return set()
+    entries_by_path = {e['path']: e for e in manifest['entries']}
+    root = entries_by_path.get(SH1_TASK, {})
+    if root.get('type') != 'directory' or root.get('role') != 'transfer-evidence':
+        return set()
+    expected = {SH1_TASK + '/' + name for name in SH1_FILES}
+    if {p for p in entries_by_path if p.startswith(SH1_TASK + '/')} != expected:
+        return set()
+    for name, (size, digest) in SH1_FILES.items():
+        rel = SH1_TASK + '/' + name
+        e = entries_by_path[rel]
+        if (e.get('type'), e.get('role'), e.get('size'), e.get('sha256')) != (
+                'file', 'transfer-evidence', size, digest):
+            return set()
+        raw = read_small(fs, rel)
+        require(len(raw) == size and hashlib.sha256(raw).hexdigest() == digest,
+                'SH1 candidate archive bytes differ: ' + rel)
+    return expected | {SH1_TASK}
 
 
 def set_attrs(path, entry):
@@ -893,7 +902,7 @@ def set_attrs(path, entry):
 def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=None,
             readback=False, resume=False, checkpoint=DEFAULT_INTERVAL,
             journal_path=None, destination_identity=None, native_required=False, allocator='default',
-            preserve_bgft=False):
+            sanitize_bgft=False):
     if progress:
         progress.log('restore: validating manifests and metadata; payload SHA-256 checked during copy')
     v = Volume(output)
@@ -901,21 +910,17 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     if progress:
         progress.log('restore: checking destination conflicts and available space')
     selected_ids = {m['title_id'] for _,m in selected}
-    dirs, files, modified = {}, {}, []
+    dirs, files = {}, {}
     skipped = []
     for p,m in selected:
         separate(p.resolve(), v.root)
         require(p.stat().st_dev != v.dev, 'archive must be on separate host storage')
         fs = Volume(p / 'filesystem')
+        omissions = sh1_omissions(m, fs) if sanitize_bgft else set()
         for e in m['entries']:
             rel = e['path']
-            if not preserve_bgft and (e['role'] == 'transfer-evidence' or rel in TASK_ROOTS or
-                                      rel.startswith('ps5/user/bgft/') or rel.startswith('user/bgft/')):
+            if rel in omissions:
                 skipped.append(rel)
-                continue
-            included_roles = ('title', 'transfer-evidence') if preserve_bgft else ('title',)
-            if e['role'] == 'parent' and not any(x['role'] in included_roles and
-                                                 x['path'].startswith(rel+'/') for x in m['entries']):
                 continue
             if e['type'] == 'directory':
                 require(rel not in files, 'path conflict: ' + rel)
@@ -934,10 +939,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                     require(len(decode_native_inode(e['native_inode'])) == 48,
                             'PS4 package archive lacks native modrev: ' + rel +
                             '; re-extract or verify/enrich with backup --resume from the original source')
-                raw = None if preserve_bgft else prepared_pdb(fs,e)
-                if raw is not None:
-                    modified.append(rel)
-                files[rel]=(fs,e,raw)
+                files[rel]=(fs,e,None)
     if native_required and any('native_inode' in e for e in
                                list(dirs.values())+[e for _,e,_ in files.values()]):
         read_native_attrs(v.root, {'type':'directory','path':'.'}, required=True)
@@ -951,8 +953,11 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                'archives': [[str(p), fingerprint(m)] for p,m in selected]}
     if allocator == 'sony':
         binding['allocator'] = allocator
-    if preserve_bgft:
-        binding['preserve_bgft'] = True
+    # Compatible with prior explicit preservation journals, never with
+    # the old blanket sanitizer's journals.
+    binding['preserve_bgft'] = True
+    if sanitize_bgft:
+        binding['sanitize_bgft'] = 'sh1-exact-v1'
     journal = Journal(journal_path, binding, resume=resume, interval=checkpoint, inspect=True)
     owned_dirs = set(journal.data['directories'])
     # Existing task IDs may never be overwritten. On resume, only accept
@@ -960,7 +965,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     for task_parent in TASK_ROOTS:
         for rel in v.children(task_parent):
             pair = v.children(rel)
-            if preserve_bgft and rel in owned_dirs and rel in dirs:
+            if rel in owned_dirs and rel in dirs:
                 require(task_root(rel) == rel and all(p in files and journal.record(p) is not None
                                                      for p in pair),
                         'unplanned content in journal-owned BGFT task: ' + rel)
@@ -1015,8 +1020,9 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     report = {'titles': sorted(selected_ids), 'files': len(files), 'bytes': size,
               'verification': 'streaming-sha256+readback' if readback else 'streaming-sha256',
               'omitted_transfer_evidence': sorted(set(skipped)),
-              'detached_playgo_references': modified,
-              'preserve_bgft': preserve_bgft,
+              'detached_playgo_references': [],
+              'preserve_bgft': not sanitize_bgft,
+              'sanitize_bgft': sanitize_bgft,
               'restored_transfer_evidence': sorted(rel for rel,(_,e,_) in files.items()
                                                    if e['role']=='transfer-evidence'),
               'native_modrev_entries': sum(len(decode_native_inode(e['native_inode'])) == 48
@@ -1130,7 +1136,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
             if 'native_dirent' in e:
                 require(os.getxattr(p.parent,NATIVE_DIRENT+p.name,follow_symlinks=False)==bytes([e['native_dirent']]),
                         'restored Sony dirent mismatch: '+rel)
-        # Archived transfer tasks are copied only by explicit opt-in.
+        # Archived transfer tasks are preserved except the exact opt-in SH1 omission.
         # Existing unrelated registrations remain untouched.
         if progress:
             progress.log('restore complete; native validation required')
@@ -1182,7 +1188,7 @@ def command(args):
                            checkpoint=args.checkpoint_mib*1024**2,
                            journal_path=manager.restore_journal(flush.backing, flush.identity),
                            destination_identity=flush.identity,native_required=True,
-                           allocator=flush.allocator, preserve_bgft=args.preserve_bgft)
+                           allocator=flush.allocator, sanitize_bgft=args.sanitize_bgft)
     with managed(args.source) as (root,flush):
         if op=='list':
             return discover(root)
