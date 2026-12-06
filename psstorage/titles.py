@@ -1027,6 +1027,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     selected_ids = {m['title_id'] for _,m in selected}
     dirs, files = {}, {}
     skipped = []
+    supplemental = []
     for p,m in selected:
         separate(p.resolve(), v.root)
         require(p.stat().st_dev != v.dev, 'archive must be on separate host storage')
@@ -1066,8 +1067,9 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
         # Bind the supplemental directory evidence to the original archive source.
         for rel, (_, e, _) in files.items():
             verify_identity(support.path(rel), e)
-        for e in support_entries(support, native_required=native_required,
-                                 preserve_inode_identity=True):
+        supplemental = support_entries(support, native_required=native_required,
+                                       preserve_inode_identity=True)
+        for e in supplemental:
             rel = e['path']
             require(rel not in files, 'support directory conflicts with file: ' + rel)
             if rel in dirs:
@@ -1093,6 +1095,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     binding['preserve_bgft'] = True
     if preserve_inode_identity:
         binding['preserve_inode_identity'] = True
+    if support_source is not None:
+        binding['support_dirs'] = fingerprint([stable_entry(e) for e in supplemental])
     if sanitize_bgft:
         binding['sanitize_bgft'] = 'magicka-referenced-v1'
     journal = Journal(journal_path, binding, resume=resume, interval=checkpoint, inspect=True)
@@ -1175,6 +1179,9 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                                                [rel for rel,(_,e,_) in files.items() if 'native_inode' not in e],
               'unsupported_xattrs': [e['path'] for e in dirs.values() if e['xattrs'] is None]+
                                     [e['path'] for _,e,_ in files.values() if e['xattrs'] is None]}
+    if support_source is not None:
+        report['support_directories'] = sorted(e['path'] for e in supplemental
+                                               if e['path'] in PS4_SUPPORT_DIRS)
     if dry_run:
         return {**report, 'status':'dry-run'}
     require(sync is not None, 'restore requires a filesystem flush callback')
