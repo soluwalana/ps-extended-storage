@@ -3,7 +3,7 @@
 Matching lineage: mount and restore in place.
 Wrong lineage or invalid format: refuse unless explicitly forced. Prepare a
 fully restored, verified host image before opening the target for writing.
-Smaller-device replacement uses an experimental verified staging-image shrink.
+Smaller-device replacement uses a verified staging-image shrink.
 """
 import argparse
 import fcntl
@@ -247,8 +247,7 @@ def restore_device(args):
                 with RawReader(template_image) as template_raw:
                     resize_report,_,_,_=plan_resize(template_raw,master,initial[2],archive,placement,modulo)
             except RetainedInodesOutsideTarget as exc:
-                if not modulo:
-                    raise
+                # Directory-only support relocation is independent of package remapping.
                 from .support_relocation import inspect_template, inode_number
                 support_relocation=inspect_template(template_image,archive,newg,exc.inodes,args.fuse_bin)
                 resize_report=dict(source_bytes=expected['geometry']['size_bytes'],
