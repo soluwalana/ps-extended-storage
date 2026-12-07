@@ -15,7 +15,7 @@ import struct
 import tempfile
 
 TITLE = re.compile(r'(?:CUSA|PPSA)[0-9]{5}')
-TASK_ID = re.compile(r'[0-9]{8}')
+TASK_ID = re.compile(r'[0-9a-fA-F]{8}')
 CONTENT = re.compile(r'[A-Z]{2}[0-9]{4}-((?:CUSA|PPSA)[0-9]{5})_[0-9]{2}-[A-Z0-9]{16}')
 TASK = 'user/bgft/task'
 TASK_REF = b'/mnt/ext0/user/bgft/task/'
@@ -48,6 +48,7 @@ def crc32c(data):
 class PDB:
     version: int
     fields: tuple
+    secondary_lengths: tuple = ()  # (field index, original second length)
 
     @classmethod
     def parse(cls, raw):
@@ -60,29 +61,50 @@ class PDB:
             require(crc32c(raw[:end]) == struct.unpack_from('<I', raw, end)[0],
                     'PDB CRC32C mismatch')
         fields = []
+        secondary = []
         pos = 4
         while pos < end:
             require(end - pos >= 12, 'truncated PDB field header')
             key, a, b = struct.unpack_from('<III', raw, pos)
             pos += 12
-            require(a == b and a <= end - pos, 'unsupported PDB field length')
+            require(b <= a <= end - pos, 'unsupported PDB field length')
+            if a != b:
+                secondary.append((len(fields), b))
             fields.append((key, raw[pos:pos+a]))
             pos += a
-        return cls(version, tuple(fields))
+        return cls(version, tuple(fields), tuple(secondary))
 
     def values(self, key):
         return [v for k, v in self.fields if k == key]
 
+    def meaningful_values(self, key):
+        # Candidate logical-length view; raw values are authoritative.
+        lengths = dict(self.secondary_lengths)
+        return [v[:lengths.get(i,len(v))] for i,(k,v) in enumerate(self.fields) if k==key]
+
     def encode(self):
+        lengths = dict(self.secondary_lengths)
+        require(len(lengths)==len(self.secondary_lengths) and all(
+            0 <= i < len(self.fields) and 0 <= n <= len(self.fields[i][1])
+            for i,n in lengths.items()), 'invalid PDB secondary length')
         raw = struct.pack('<I', self.version) + b''.join(
-            struct.pack('<III', k, len(v), len(v)) + v for k, v in self.fields)
+            struct.pack('<III', k, len(v), lengths.get(i,len(v))) + v
+            for i,(k,v) in enumerate(self.fields))
         return raw + struct.pack('<I', crc32c(raw)) if self.version == 1 else raw
 
     def without_reference(self, ref):
         require(self.version == 1 and self.values(REF_FIELD) == [ref],
                 'ambiguous or unsupported PlayGo task reference')
-        return PDB(self.version, tuple((k, v) for k, v in self.fields
-                                      if k != REF_FIELD)).encode()
+        lengths = dict(self.secondary_lengths)
+        fields, secondary = [], []
+        for i,(k,v) in enumerate(self.fields):
+            if k == REF_FIELD:
+                require(lengths.get(i,len(v)) == len(v), 'unsupported reference length')
+                continue
+            if i in lengths:
+                secondary.append((len(fields),lengths[i]))
+            fields.append((k,v))
+        return PDB(self.version,tuple(fields),tuple(secondary)).encode()
 
 
 @dataclass(frozen=True)
@@ -186,6 +208,18 @@ def task_owner(pdb):
     require(TITLE.fullmatch(title) and match and match[1] == title,
             'inconsistent BGFT title/content identity')
     return title, content
+
+
+def task_records(v, rel):
+    """Accept flat regular-file inventories, but require consistent PDB ownership."""
+    require(TASK_ID.fullmatch(rel.rsplit('/',1)[1]), 'unrecognized task ID')
+    paths = v.children(rel)
+    require({rel+'/d0.pdb',rel+'/d1.pdb'} <= set(paths) and
+            all(v.path(p).is_file() for p in paths), 'unrecognized task inventory')
+    records = [PDB.parse(v.original(rel+'/'+name).raw) for name in ('d0.pdb','d1.pdb')]
+    owner = task_owner(records[0])
+    require(task_owner(records[1]) == owner, 'conflicting task owners')
+    return paths, records, owner
 
 
 def plan_cleanup(root, completed_titles):

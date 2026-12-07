@@ -44,6 +44,21 @@ class CleanupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             PDB.parse(p.encode()[:-1] + b'\0')
 
+    def test_unequal_lengths_roundtrip(self):
+        for version in (0,1):
+            p = PDB(version, ((0x191,b'12345678'),(REF_FIELD,b'x'),
+                             (0x13b0,b'{}'+b'\xaf'*31)), ((0,4),(2,2)))
+            parsed = PDB.parse(p.encode())
+            self.assertEqual(parsed,p)
+            self.assertEqual(parsed.encode(),p.encode())
+            self.assertEqual(parsed.meaningful_values(0x191),[b'1234'])
+            if version == 1:
+                detached = PDB.parse(parsed.without_reference(b'x'))
+                self.assertEqual(detached.fields,(p.fields[0],p.fields[2]))
+                self.assertEqual(detached.secondary_lengths,((0,4),(1,2)))
+        with self.assertRaises(ValueError):
+            PDB.parse(struct.pack('<IIII',0,0x191,8,9)+b'12345678')
+
     def test_only_completed_title(self):
         self.task(OTHER, LBP, LC)
         self.put('user/app/' + LBP + '/app.pkg', b'opaque')

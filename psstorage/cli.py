@@ -16,6 +16,8 @@ def management(argv):
     from .extended import derive, inspect, read_master
     p = argparse.ArgumentParser(description='PlayStation extended storage (read-only by default)')
     sub = p.add_subparsers(dest='command', required=True)
+    from . import volume_template
+    volume_template.add_parser(sub)
     a = sub.add_parser('info', help='validate encrypted header and show UFS2 geometry')
     a.add_argument('source')
     a = sub.add_parser('mount', help='mount an image or block device (read-only by default)')
@@ -58,8 +60,18 @@ def management(argv):
             a.add_argument('--dry-run', action='store_true')
             a.add_argument('--checkpoint-mib', type=int, default=256, help='durable transfer checkpoint interval in MiB (default: 256)')
             a.add_argument('--preserve-inode-identity', action='store_true',
-                           help='experimental: capture or restore exact native inode numbers and generations')
+                           help='capture or restore exact native inode numbers and generations (automatic for managed PS4 backups)')
         if op == 'restore':
+            a.add_argument('--force', action='store_true',
+                           help='BLOCK DEVICE ONLY: replace an incompatible drive with the original verified PS4 template; destroys existing contents')
+            a.add_argument('--yes', action='store_true',
+                           help='BLOCK DEVICE ONLY: skip final interactive replacement confirmation; requires --force')
+            a.add_argument('--experiment-modulo-placement', action='store_true',
+                           help='Compatibility option: enable modulo package CG placement explicitly; automatic on smaller targets')
+            a.add_argument('--work-dir', help='host staging directory for forced block-device replacement')
+            a.add_argument('--fuse-bin', help='driver executable for direct block-device restore')
+            a.add_argument('--exact-placement', metavar='PLAN',
+                           help='experimental: replay native PS4 data and indirect block addresses from JSON; requires inode preservation and --readback; cross-volume requires package-only identity')
             a.add_argument('--package-identity-only', action='store_true',
                            help='preserve exact inode identity only for package files and their hardlinks; requires --preserve-inode-identity')
             a.add_argument('--allow-cross-volume-identity', action='store_true',
@@ -74,12 +86,15 @@ def management(argv):
                               help='omit only Magicka-owned BGFT pairs referenced by its PlayGo PDBs; never rewrite PlayGo')
             a.set_defaults(sanitize_bgft=False)
         if op == 'backup':
+            a.add_argument('--fuse-bin', help='driver executable for automatic PS4 template extraction; default: source mount executable or PATH')
             a.add_argument('--all', action='store_true')
             a.add_argument('--resume', action='store_true', help='resume durable partial files, verify completed archives, or migrate a legacy library index')
         a.add_argument('--json', action='store_true', help='machine-readable output (default)')
     args = p.parse_args(argv)
     try:
-        if args.command == 'info':
+        if args.command == 'template':
+            result = volume_template.command(args)
+        elif args.command == 'info':
             with RawReader(args.source) as r:
                 result = inspect(r, derive(r, read_master()))
         elif args.command in ('open', 'unlock'):
@@ -121,10 +136,15 @@ def management(argv):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'open', 'unlock', 'close', 'lock', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore'):
+    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'open', 'unlock', 'close', 'lock', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore', 'template'):
+        from .privilege import elevate_if_needed
+        try:
+            elevate_if_needed(sys.argv[1:])
+        except (OSError, RuntimeError) as e:
+            sys.exit(f'error: {e}')
         return management(sys.argv[1:])
     if len(sys.argv) == 1 or sys.argv[1] in ('-h', '--help'):
-        print('Management: psstorage {info,mount,status,umount,open,close,bgft-cleanup,list,backup,verify,restore} --help')
+        print('Management: psstorage {info,mount,status,umount,open,close,bgft-cleanup,list,backup,verify,restore,template} --help')
         print('Diagnostics: psstorage SOURCE {probe,sample} --help')
         if len(sys.argv) == 1:
             return

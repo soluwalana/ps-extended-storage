@@ -20,7 +20,7 @@ from .progress import Progress, amount
 from .transfer import Journal, DEFAULT_INTERVAL, fingerprint, identity
 
 from .bgft import (Volume, PDB, TITLE, CONTENT, TASK_ID, TASK, TASK_REF,
-                   REF_FIELD, task_owner, require, sync_dir, MAX_PDB)
+                   REF_FIELD, task_owner, task_records, require, sync_dir, MAX_PDB)
 
 CHUNK = 16 * 1024 * 1024
 SCHEMA = 1
@@ -78,6 +78,8 @@ def discover(root):
     v = Volume(root)
     titles = {}
     warnings = []
+    orphan_tasks, unresolved_tasks = [], []
+    task_names, base_content = {}, {}
     for parent in APP_ROOTS:
         for rel in v.children(parent):
             title = rel_owner(rel)
@@ -103,37 +105,42 @@ def discover(root):
             m = CONTENT.fullmatch(rel.rsplit('/', 1)[1])
             if m:
                 row['content_ids'].append(m[0])
+                if parent in ('user/playgo/app','ps5/user/playgo/app'):
+                    base_content.setdefault(title,set()).add(m[0])
             row['total_bytes'] += sum(v.path(p).stat().st_size for p in v.files(rel))
     for parent in TASK_ROOTS:
         for rel in v.children(parent):
             try:
                 require(task_root(rel) == rel, 'unrecognized task ID')
-                paths = v.children(rel)
-                require({p.rsplit('/', 1)[1] for p in paths} == {'d0.pdb', 'd1.pdb'},
-                        'unrecognized task inventory')
-                records = [PDB.parse(read_small(v, p)) for p in paths]
-                owner, content = task_owner(records[0])
-                require(task_owner(records[1]) == (owner, content), 'conflicting task owners')
+                paths, records, (owner,content) = task_records(v,rel)
             except (ValueError, OSError) as exc:
                 warnings.append(f'unassociated task {rel}: {exc}')
+                unresolved_tasks.append(rel)
                 continue
             if owner not in titles:
                 warnings.append('orphan task: ' + rel)
+                orphan_tasks.append({'path':rel,'title_id':owner,'content_id':content})
                 continue
             row = titles[owner]
             row['transfer_tasks'].append(rel)
             row['content_ids'].append(content)
             row['total_bytes'] += sum(v.path(p).stat().st_size for p in paths)
-            names = records[0].values(0x69)
-            if len(names) == 1:
-                row['display_name'] = names[0].decode('utf-8', errors='replace')
+            for record in reversed(records):
+                names = record.values(0x69)
+                if len(names)==1:
+                    name = names[0].decode('utf-8',errors='replace').strip('\0 \t\r\n')
+                    if name:
+                        task_names.setdefault(owner,{}).setdefault(content,[]).append(name)
+                        break
     # PS5 application PDBs use a different field namespace from PS4.
     # Prefer the base application's d1, then d0; never use DLC display names.
     for row in titles.values():
         ps5 = row['platform'] == 'PS5'
         content_key, name_key = (0xf4241, 0xf424d) if ps5 else (0x74, 0x69)
-        app_dir = 'ps5/user/app/' + row['title_id']
+        app_dir = ('ps5/' if ps5 else '') + 'user/app/' + row['title_id']
         names_by_path = {}
+        ps4_candidates = []
+        base_ids = base_content.setdefault(row['title_id'],set())
         for root in row['roots']:
             for p in v.files(root):
                 if p.rsplit('/', 1)[1] not in ('d0.pdb', 'd1.pdb'):
@@ -144,12 +151,16 @@ def discover(root):
                 try:
                     parsed = PDB.parse(raw)
                     valid_identity = False
+                    matched = set()
                     for content in parsed.values(content_key):
                         value = content.decode('ascii')
                         m = CONTENT.fullmatch(value)
                         if m and m[1] == row['title_id']:
                             row['content_ids'].append(value)
                             valid_identity = True
+                            matched.add(value)
+                    if p.startswith(app_dir+'/'):
+                        base_ids.update(matched)
                     names = parsed.values(name_key)
                     if len(names) == 1:
                         name = names[0].decode('utf-8', errors='replace').strip()
@@ -159,20 +170,28 @@ def discover(root):
                                     names_by_path[p] = name
                                 elif not valid_identity:
                                     row['warnings'].append(f'{p}: missing or mismatched PS5 content identity')
-                        elif name and not row['display_name']:
-                            row['display_name'] = name
+                        elif name and matched and (p.startswith(app_dir+'/') or p.startswith('user/playgo/app/')):
+                            ps4_candidates.append((p,matched,name))
                 except (ValueError, UnicodeError) as exc:
                     row['warnings'].append(f'{p}: {exc}')
+        fallback = next((names[-1] for content,names in sorted(
+            task_names.get(row['title_id'],{}).items()) if content in base_ids),None)
         if ps5:
             row['display_name'] = (names_by_path.get(app_dir + '/d1.pdb')
                                    or names_by_path.get(app_dir + '/d0.pdb')
-                                   or row['display_name'])
+                                   or fallback)
+        else:
+            candidates = sorted(ps4_candidates,key=lambda x:(
+                not x[0].startswith(app_dir+'/'),not x[0].endswith('/d1.pdb'),x[0]))
+            row['display_name'] = next((name for _,ids,name in candidates if ids & base_ids),fallback)
         row['roots'].sort()
         row['transfer_tasks'].sort()
         row['content_ids'] = sorted(set(row['content_ids']))
         row['patch'] = any('/patch/' in p for p in row['roots'])
         row['dlc'] = any('/addcont' in p for p in row['roots'])
-    return {'titles': [titles[k] for k in sorted(titles)], 'warnings': sorted(set(warnings))}
+    return {'titles': [titles[k] for k in sorted(titles)], 'warnings': sorted(set(warnings)),
+            'orphan_tasks': sorted(orphan_tasks,key=lambda x:x['path']),
+            'unresolved_tasks': sorted(set(unresolved_tasks))}
 
 
 def package_entry(e):
@@ -250,8 +269,12 @@ def sony_ps5_payload(entry):
             entry.get('size', 0) >= 128 * 1024**2)
 
 
-def prepare_payload(path, entry, allocator):
+def prepare_payload(path, entry, allocator, placement=None):
     apply_native_inode(path, entry)
+    if placement is not None:
+        from .placement import XATTR
+        require(path.stat().st_size == 0, 'exact placement requires an empty package')
+        os.setxattr(path, XATTR, placement, follow_symlinks=False)
     if allocator == 'sony' and sony_ps5_payload(entry):
         os.setxattr(path, PACKAGE_HINT, b'\x05', follow_symlinks=False)
 
@@ -563,7 +586,7 @@ def stable_entry(e):
     return {k: val for k, val in e.items() if k not in ('sha256', 'atime_ns')}
 
 
-def check_resume(v, path, title, es, *, progress=None):
+def check_resume(v, path, title, es, *, progress=None, association=None):
     """Reuse only a complete, verified archive matching the current source."""
     manifest = verify_archive(path, expected_title=title, progress=progress)
     # Legacy archives can be enriched only after verifying their original
@@ -598,6 +621,13 @@ def check_resume(v, path, title, es, *, progress=None):
                               len(decode_native_inode(old[k])))):
                 old[k] = new[k]
                 changed = True
+    if association:
+        for key,value in association.items():
+            require(key not in manifest or manifest[key]==value,
+                    'resume volume or placement differs: '+title)
+            if key not in manifest:
+                manifest[key] = value
+                changed = True
     if changed:
         atomic_json(path / 'manifest.json', manifest)
     return manifest
@@ -605,7 +635,7 @@ def check_resume(v, path, title, es, *, progress=None):
 
 def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=None,
            checkpoint=DEFAULT_INTERVAL, source_identity=None, native_required=False,
-           preserve_inode_identity=False):
+           preserve_inode_identity=False, volume_context=None):
     if progress:
         progress.log('backup: discovering titles and building source inventory')
     v = Volume(root)
@@ -616,8 +646,16 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
     plans = [(row, entries(v, [(r, 'title') for r in row['roots']] +
                            [(r, 'transfer-evidence') for r in row['transfer_tasks']],
                            native_required=native_required,
-                           preserve_inode_identity=preserve_inode_identity))
+                           preserve_inode_identity=preserve_inode_identity or
+                           (volume_context is not None and row['title_id'].startswith('CUSA'))))
              for row in chosen]
+    associations = {}
+    if volume_context is not None and any(row['title_id'].startswith('CUSA') for row,_ in plans):
+        from .volume_capture import association
+        if not dry_run:
+            out = safe_host_dir(out, create=True)
+            require(out.stat().st_dev != v.dev, 'backup must be on separate host storage')
+        associations = association(v.root, out, inventory, plans, volume_context, dry_run=dry_run)
     reused = {}
     journals = {}
     for index, (row, es) in enumerate(plans, 1):
@@ -628,7 +666,7 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
         # Check every selected package inventory before copying payloads.
         by_path = {e['path']: e for e in es}
         for rel, e in by_path.items():
-            if e['type'] == 'file' and rel.endswith(('/app.json', '/patch.json')):
+            if e['type'] == 'file' and e['role'] != 'transfer-evidence' and rel.endswith(('/app.json', '/patch.json')):
                 verify_package_json(rel, json.loads(read_small(v, rel)), by_path)
         existing = [out / name for name in (title, title + '.partial')
                     if os.path.lexists(out / name)]
@@ -646,6 +684,10 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
             binding = {'kind': 'backup', 'source': source_identity or identity(v.root),
                        'output': str(out), 'title': title,
                        'inventory': fingerprint([stable_entry(e) for e in es])}
+            if title in associations:
+                # Identity and exact placement are bound even for dry-run.
+                binding['volume_template_id'] = associations[title]['volume_template']['id']
+                binding['placement_sha256'] = fingerprint(associations[title]['placement'])
             j = Journal(jp, binding, resume=resume, interval=checkpoint, inspect=True)
             journals[title] = j
     total = sum(e['size'] - journals[row['title_id']].offset(e['path'], e['size'])
@@ -664,7 +706,7 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
     require(total <= st.f_bavail * st.f_frsize, 'insufficient archive capacity')
     # One-time migration for a fully published v1 library. Never use this
     # shortcut for partial stages, new copies, or ordinary v2 resume.
-    if resume and not preserve_inode_identity and legacy_library(out) and len(reused) == len(plans) and all(
+    if resume and not preserve_inode_identity and not associations and legacy_library(out) and len(reused) == len(plans) and all(
             reused[row['title_id']] == out / row['title_id'] and not native_required
             for row, _ in plans):
         if progress:
@@ -676,7 +718,7 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
         if title in reused:
             if progress:
                 progress.log(f'resume: checking {title} {reused[title].name}')
-            check_resume(v, reused[title], title, es, progress=progress)
+            check_resume(v, reused[title], title, es, progress=progress, association=associations.get(title))
     reports = []
     completed_bytes = 0
     for index, (row, es) in enumerate(plans, 1):
@@ -754,10 +796,11 @@ def backup(root, output, titles=(), *, dry_run=False, resume=False, progress=Non
         after = entries(v, [(r, 'title') for r in row['roots']] +
                         [(r, 'transfer-evidence') for r in row['transfer_tasks']],
                         native_required=native_required,
-                        preserve_inode_identity=preserve_inode_identity)
+                        preserve_inode_identity=preserve_inode_identity or title in associations)
         require([stable_entry(e) for e in es] == [stable_entry(e) for e in after],
                 'source inventory changed during backup')
-        manifest = {**row, 'schema_version': SCHEMA, 'complete': True, 'entries': es}
+        manifest = {**row, 'schema_version': SCHEMA, 'complete': True, 'entries': es,
+                    **associations.get(title,{})}
         atomic_json(stage / 'manifest.json', manifest)
         verify_archive(stage, expected_title=title, progress=progress)
         if progress:
@@ -819,7 +862,7 @@ def validate_entry(e, title, by_path):
     elif e['role'] == 'transfer-evidence':
         t = task_root(rel)
         require(t and (rel == t and e['type'] == 'directory' or
-                rel in (t+'/d0.pdb', t+'/d1.pdb') and e['type'] == 'file'),
+                str(Path(rel).parent) == t and e['type'] == 'file'),
                 'invalid transfer evidence path')
     else:
         require(e['type'] == 'directory' and rel_owner(rel) is None and task_root(rel) is None,
@@ -903,6 +946,13 @@ def verify_archive(path, expected_title=None, *, progress=None, hash_payload=Tru
     for e in manifest['entries']:
         validate_entry(e, title, by_path)
     require(by_path, 'empty archive')
+    if 'volume_template' in manifest or 'placement' in manifest:
+        from .placement import load_plan
+        binding = manifest['volume_template']
+        require(title.startswith('CUSA') and set(binding)=={'id','content_sha256'} and
+                all(isinstance(v,str) and re.fullmatch('[0-9a-f]{64}',v) for v in binding.values()),
+                'invalid volume template association')
+        load_plan(manifest['placement'], {rel:(None,e,None) for rel,e in by_path.items() if e['type']=='file'}, {title})
     if progress and hash_payload:
         progress.phase(f'{title} archive verification', sum(e.get('size', 0) for e in by_path.values()))
     for rel, e in by_path.items():
@@ -916,16 +966,14 @@ def verify_archive(path, expected_title=None, *, progress=None, hash_payload=Tru
             if hash_payload:
                 require(hash_file(p, progress=progress, label=rel, action='archive hash') == e['sha256'],
                         'archive integrity failure: ' + rel)
-            if rel.endswith('.pdb'):
+            if e['role'] != 'transfer-evidence' and rel.endswith('.pdb'):
                 raw = read_small(fs, rel)
                 require(hashlib.sha256(raw).hexdigest() == e['sha256'], 'archive metadata hash mismatch: ' + rel)
                 if raw:
-                    pdb = PDB.parse(raw)
-                    if e['role'] == 'transfer-evidence':
-                        require(task_owner(pdb)[0] == title, 'foreign BGFT task evidence')
+                    PDB.parse(raw)
                 else:
                     require(rel.endswith('/f0.pdb'), 'unexpected empty PDB')
-            if rel.endswith(('/app.json', '/patch.json')):
+            if e['role'] != 'transfer-evidence' and rel.endswith(('/app.json', '/patch.json')):
                 raw = read_small(fs, rel)
                 require(hashlib.sha256(raw).hexdigest() == e['sha256'], 'archive metadata hash mismatch: ' + rel)
                 data = json.loads(raw)
@@ -935,7 +983,7 @@ def verify_archive(path, expected_title=None, *, progress=None, hash_payload=Tru
                     crc = rel.rsplit('/', 1)[0] + '/app.crc'
                     require(crc in by_path and by_path[crc].get('sha256','').lower() ==
                             expected.lower(), 'app.crc digest mismatch')
-            if rel.endswith('.pbm.backup'):
+            if e['role'] != 'transfer-evidence' and rel.endswith('.pbm.backup'):
                 other = by_path.get(rel[:-7])
                 require(other and other.get('sha256') == e['sha256'], 'PBM backup mismatch')
     # Check directory entries too: no undeclared empty dirs or extra files.
@@ -957,8 +1005,15 @@ def verify_archive(path, expected_title=None, *, progress=None, hash_payload=Tru
                 e['path'].lower().endswith(('.pkg','.pfs')) for e in by_path.values()),
             'archive lacks application payload')
     for task in {task_root(p) for p,e in by_path.items() if e['role']=='transfer-evidence'}:
-        require(task and set(p for p in by_path if p.startswith(task+'/')) ==
-                {task+'/d0.pdb',task+'/d1.pdb'}, 'incomplete BGFT evidence pair')
+        require(task and by_path.get(task,{}).get('role') == 'transfer-evidence',
+                'missing BGFT evidence directory')
+        paths, records, (owner,_) = task_records(fs,task)
+        require(owner == title and all(by_path[p]['role']=='transfer-evidence' for p in paths),
+                'foreign BGFT task evidence')
+        for name,record in zip(('d0.pdb','d1.pdb'),records):
+            rel = task+'/'+name
+            require(hashlib.sha256(record.encode()).hexdigest()==by_path[rel]['sha256'],
+                    'archive BGFT metadata hash mismatch: '+rel)
     if progress and hash_payload:
         progress.finish_phase()
     return manifest
@@ -1056,7 +1111,14 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
             readback=False, resume=False, checkpoint=DEFAULT_INTERVAL,
             journal_path=None, destination_identity=None, native_required=False, allocator='default',
             sanitize_bgft=False, preserve_inode_identity=False, support_source=None,
-            allow_cross_volume_identity=False, package_identity_only=False):
+            allow_cross_volume_identity=False, package_identity_only=False, exact_placement=None):
+    if exact_placement is not None:
+        require(preserve_inode_identity,
+                '--exact-placement requires --preserve-inode-identity')
+        require(not allow_cross_volume_identity or package_identity_only,
+                'cross-volume exact placement requires --package-identity-only')
+        require(allocator == 'sony' and readback and not resume,
+                '--exact-placement requires Sony allocator and --readback; resume is unsupported')
     require(not package_identity_only or preserve_inode_identity,
             '--package-identity-only requires --preserve-inode-identity')
     require(not package_identity_only or support_source is None,
@@ -1104,6 +1166,12 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                             'PS4 package archive lacks native modrev: ' + rel +
                             '; re-extract or verify/enrich with backup --resume from the original source')
                 files[rel]=(fs,e,None)
+    placement_wires = {}
+    if exact_placement is not None:
+        from .placement import load_plan, XATTR
+        placement_wires = load_plan(exact_placement, files, selected_ids)
+        require(os.getxattr(v.root, XATTR, follow_symlinks=False) == b'\x01',
+                'upgrade driver: exact package placement unavailable')
     if support_source is not None:
         require(preserve_inode_identity and all(t.startswith('CUSA') for t in selected_ids),
                 'support source requires PS4-only inode identity restoration')
@@ -1140,6 +1208,13 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                 for rel, e in dirs.items()}
         files = {rel: (fs, rebind_identity(e, destination) if rel in exact_files else e, raw)
                  for rel, (fs, e, raw) in files.items()}
+        if placement_wires:
+            from .placement import rebind_wire
+            placement_wires = {
+                rel: rebind_wire(wire, destination,
+                                 decode_native_identity(files[rel][1]['native_identity']))
+                for rel, wire in placement_wires.items()
+            }
         if progress:
             progress.log('restore: cross-volume identity override; retaining geometry, inode and generation')
     if native_required and any('native_inode' in e for e in
@@ -1169,6 +1244,9 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
         binding['allow_cross_volume_identity'] = True
     if package_identity_only:
         binding['package_identity_only'] = True
+    if placement_wires:
+        binding['exact_placement'] = {p: hashlib.sha256(w).hexdigest()
+                                      for p, w in sorted(placement_wires.items())}
     if portable_ps4:
         binding['portable_ps4_inode'] = 'bitmap-home-v1'
     if support_source is not None:
@@ -1187,11 +1265,10 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                                                      for p in pair),
                         'unplanned content in journal-owned BGFT task: ' + rel)
                 continue
-            require({p.rsplit('/',1)[1] for p in pair} == {'d0.pdb','d1.pdb'},
-                    'unknown existing BGFT task: ' + rel)
-            owners = [task_owner(PDB.parse(read_small(v,p))) for p in pair]
-            require(task_root(rel)==rel and owners[0]==owners[1] and owners[0][0] not in selected_ids
-                    and rel not in dirs, 'conflicting or ambiguous destination BGFT task: ' + rel)
+            require(task_root(rel)==rel,'unknown existing BGFT task: '+rel)
+            _,_,(owner,_) = task_records(v,rel)
+            require(owner not in selected_ids and rel not in dirs,
+                    'conflicting or ambiguous destination BGFT task: '+rel)
     require(owned_dirs <= dirs.keys() and journal.data['files'].keys() <= files.keys(),
             'journal paths outside restore plan')
     newdirs = {}
@@ -1262,6 +1339,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
     if support_source is not None:
         report['support_directories'] = sorted(e['path'] for e in supplemental
                                                if e['path'] in PS4_SUPPORT_DIRS)
+    if placement_wires:
+        report['exact_placement_paths'] = sorted(placement_wires)
     if dry_run:
         return {**report, 'status':'dry-run'}
     require(sync is not None, 'restore requires a filesystem flush callback')
@@ -1283,7 +1362,8 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
         sync()
         def priority(item):
             rel,(fs,e,raw)=item
-            return (not rel.lower().endswith(('.pkg','.pfs')), 'hardlink_to' in e, rel)
+            return (rel not in placement_wires and not (e.get('hardlink_to') in placement_wires),
+                    not rel.lower().endswith(('.pkg','.pfs')), 'hardlink_to' in e, rel)
         expected={}
         if progress:
             progress.phase('restore copy + streaming SHA-256', sum(len(raw) if raw is not None else e['size']
@@ -1315,7 +1395,7 @@ def restore(source, output, titles=(), *, dry_run=False, sync=None, progress=Non
                         package_creation(path, e, allocator, rel in exact_files):
                     copy_file(fs.path(rel),path,digest,raw=raw,progress=progress,label=rel,readback=False,
                               journal=journal,size=len(raw) if raw is not None else e['size'],sync=sync,
-                              prepare=lambda p: prepare_payload(p,e,allocator))
+                              prepare=lambda p: prepare_payload(p,e,allocator,placement_wires.get(rel)))
                 require(path.stat().st_size == (len(raw) if raw is not None else e['size']),
                         'destination size mismatch: ' + rel)
                 set_attrs(path,e)
@@ -1404,6 +1484,14 @@ def managed(source, writable=False):
         flush.backing = Path(state['source']).resolve(strict=True)
         flush.identity = identity(flush.backing)
         flush.allocator = state.get('allocator', 'default')
+        flush.read_write = state['read_write']
+        flush.mapper = '/dev/mapper/' + state['name']
+        flush.fuse_bin = state.get('fuse_bin')
+        if not flush.fuse_bin and state.get('fuse_pid') and manager.process_start(state['fuse_pid']) == state.get('fuse_start'):
+            try:
+                flush.fuse_bin = os.readlink('/proc/'+str(state['fuse_pid'])+'/exe')
+            except OSError:
+                pass
         yield root,flush
         check()
 
@@ -1414,6 +1502,11 @@ def command(args):
     if op=='verify':
         return verify(args.source,args.titles,progress=progress)
     if op=='restore':
+        from .device_restore import is_block_output, restore_device
+        if is_block_output(args.output):
+            return restore_device(args)
+        require(not any(getattr(args,k,None) for k in ('force','yes','work_dir','fuse_bin','experiment_modulo_placement')),
+                '--force, --yes, --work-dir, --fuse-bin and --experiment-modulo-placement require a block-device output')
         from . import mount as manager
         from contextlib import ExitStack
         with ExitStack() as stack:
@@ -1431,7 +1524,8 @@ def command(args):
                            allocator=flush.allocator, sanitize_bgft=args.sanitize_bgft,
                            preserve_inode_identity=args.preserve_inode_identity, support_source=support_root,
                            allow_cross_volume_identity=args.allow_cross_volume_identity,
-                           package_identity_only=args.package_identity_only)
+                           package_identity_only=args.package_identity_only,
+                           exact_placement=getattr(args, 'exact_placement', None))
     with managed(args.source) as (root,flush):
         if op=='list':
             return discover(root)
@@ -1443,7 +1537,9 @@ def command(args):
         if progress:
             progress.log('backup: acquiring archive output lock')
         with manager.backup_locked(args.output):
+            flush.template_fuse_bin = getattr(args, 'fuse_bin', None)
             return backup(root,args.output,args.titles,dry_run=args.dry_run,
                           resume=args.resume,progress=progress,
                           checkpoint=args.checkpoint_mib*1024**2,source_identity=flush.identity,
-                          native_required=True, preserve_inode_identity=args.preserve_inode_identity)
+                          native_required=True, preserve_inode_identity=args.preserve_inode_identity,
+                          volume_context=flush)
