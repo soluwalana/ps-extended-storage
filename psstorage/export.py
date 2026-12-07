@@ -12,7 +12,7 @@ def export_image(source, output, *, master=None):
         key = derive(reader, read_master() if master is None else master)
         geometry = inspect(reader, key)
         # Exclusive creation also rejects source aliases and existing output.
-        with open(output, 'xb') as target:
+        with open(output, 'xb', opener=lambda path, flags: os.open(path, flags, 0o600)) as target:
             for offset in range(0, reader.size, CHUNK):
                 data = read_aligned(reader, key, offset, min(CHUNK, reader.size-offset))
                 if not any(data):
