@@ -72,6 +72,11 @@ def target_geometry(geometry,size):
     return dict(geometry,size_bytes=size,ncg=ncg),frags
 
 
+def use_modulo_placement(source_size,target_size,explicit=False):
+    """Automatically wrap out-of-range package CGs on a smaller target."""
+    return bool(explicit or target_size<source_size)
+
+
 def placement_for_target(plan,geometry,frags,modulo=False):
     """Map CG index modulo target ncg, retaining the local fragment offset.
 
@@ -274,7 +279,7 @@ def sb_replacement(old,layout,newg,size,dsize,cssize,totals,marker,primary):
     return bytes(sb)
 
 
-def plan_resize(raw,master,target_size,archive=None,placement=None,modulo=False):
+def plan_resize(raw,master,target_size,archive=None,placement=None,modulo=True):
     desc=vt.describe(raw,master,empty=False)
     newg,size=target_geometry(desc['geometry'],target_size)
     require(target_size<raw.size,'resize requires smaller target')
@@ -420,7 +425,7 @@ def verify_resize_writes(raw,mapped,size,writes,capacity):
                 'resized metadata readback mismatch at '+hex(off))
 
 
-def shrink_image(path,master,size,archive,placement,modulo=False):
+def shrink_image(path,master,size,archive,placement,modulo=True):
     vt.offline(path)
     with RawReader(path) as raw:
         desc=vt.describe(raw,master,empty=False)
