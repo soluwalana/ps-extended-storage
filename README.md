@@ -140,11 +140,13 @@ identity and placement failed recognition. A mixed PS4/PS5 original-lineage
 restore also succeeded. On 2026-12-06, LBP was restored to a 256.64 GB device
 from a 500.11 GB template (144 → 74 CGs) and successfully transferred and
 launched. Six empty PS5 support directories acquired new inode identities.
-The original package addresses remained unchanged.
+The operator also confirmed modulo relocation of a package extent from CG134
+(to CG60 under the implemented 74-group modulo policy).
 
 These observations support a volume-lineage dependency, not a decoded
-package authentication mechanism. Actual package address remapping and
-other firmware/device/title variants remain unvalidated. See the
+package authentication mechanism. Modulo package extent relocation has an
+operator-reported successful native test; collision-driven CG advancement
+and other firmware/device/title variants remain unvalidated. See the
 [on-disk research](https://github.com/soluwalana/fuse-ufs/blob/research/lbp-restore/docs/ps5-on-disk-research.md)
 and [restore limitations](docs/volume-template.md). Physical writes remain
 explicit opt-in; unit tests alone do not establish native acceptance.
