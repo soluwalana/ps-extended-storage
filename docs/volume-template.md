@@ -6,9 +6,9 @@ package inode and block placement replay. The minimal identity requirements
 remain unknown. Preserve the entire native empty raw volume rather than
 trying to synthesize undocumented metadata or re-encrypt a target filesystem.
 
-## Scope
+## Historical empty-image capture prototype
 
-This prototype accepts an existing **offline native empty image** (S100, Z0,
+The original manual capture prototype accepts an existing **offline native empty image** (S100, Z0,
 etc.), not a populated image or physical device. It keeps every logical raw
 byte at its original address, including both encrypted headers, raw capacity
 record, all CGs, inode tables, hidden inode 3, initial directories and unused
@@ -31,7 +31,7 @@ SEEK_DATA skips holes when supported; otherwise the tool scans the file.
 Copy preserves raw bytes and offsets, not necessarily the host extent layout.
 Readback verifies each copy. Output paths must not already exist.
 
-## QZ6 prototype
+## Historical QZ6 prototype
 
 Run from the updated ps-extended-storage installation (or use
 python3 -m psstorage.cli with the checkout on PYTHONPATH). Retain the key
@@ -78,7 +78,7 @@ including zero regions unless zero-read behavior of discarded sectors has
 been independently verified. Do not attach multiple clones of the same
 lineage to the console simultaneously.
 
-## Limitations / next phase
+## Historical prototype limitations (superseded in part by automatic capture)
 
 - Capture from populated source is intentionally not implemented. A later
   extraction tool should operate on a disposable clone, remove title-owned
@@ -98,7 +98,7 @@ lineage to the console simultaneously.
   changes are attempted.
 
 
-## Automatic template capture during managed backup (experimental)
+## Automatic template capture during managed backup
 
 QZ4 repeated the successful original-lineage PS4 restoration alongside PS5
 titles backed up from an entirely different volume. PS5 archives remain
@@ -120,7 +120,8 @@ A managed read-only backup containing CUSA titles now:
    Requires clean unmount and a second ownership audit and verifies all
    omitted extents are free. Publishes a fingerprinted stripped template only
    after verification. Unlike a native empty baseline, it can retain extra
-   support directories; its native equivalence is not yet demonstrated.
+   support directories; the LBP stripped-template restore has since passed
+   native validation.
 5. Captures full native identity and dense package placement for each selected
    PS4 title from the source inode and indirect tables. Stores the template
    header/content fingerprints and placement plan inside manifest.json.
@@ -201,7 +202,8 @@ support directories and package extents may be relocated. Archived PS4 inode
 identities remain fixed. All allocation bounds and ownership must pass. See the
 smaller-drive section below. PS5-only direct restores require an already formatted
 valid volume and do not use a PS4 template. One PS4 title per direct restore
-is supported. Manual overrides and resume remain available on managed mounts.
+is supported. Managed-mount resume remains available. Historical research
+overrides are not part of the normal public restore workflow.
 
 If the source mount predates driver-path recording, or its executable was rebuilt, pass `--fuse-bin /absolute/path/to/fuse-ufs-bin` to `psstorage backup`. Driver resolution occurs before building the temporary extraction image; existing verified templates do not require a second FUSE instance.
 
@@ -259,9 +261,8 @@ allocation and fails on any newly introduced conflict. Archived PS4 inode
 numbers/generations are never wrapped; out-of-range archive identities fail.
 The archived placement plan remains unchanged.
 
-The legacy --experiment-modulo-placement flag remains accepted and is
-redundant when downsizing. Same-size restoration without the flag continues
-to demand original package placement. Growth is not implemented.
+Downsizing requires no placement options. Same-size restoration continues
+to demand original package placement by default. Growth is not implemented.
 
 Native evidence (2026-12-06): the original-lineage LBP restoration on the
 256.64 GB Samsung target was recognized, transferred back to internal storage,
