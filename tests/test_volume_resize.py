@@ -42,12 +42,60 @@ class ResizeTests(unittest.TestCase):
         self.assertEqual(count,2)
         self.assertEqual(plan['packages']['x']['runs'],[[4056,2]])
 
-    def test_modulo_rejects_overlap_and_partial_tail(self):
+    def test_modulo_bumps_conflict_without_displacing_original(self):
         g=dict(fpg=1000,ncg=3,frag=8)
-        for runs,pattern in (([[4056,2],[1056,1]],'overlapping'),
-                             ([[2696,2]],'cannot fit')):
-            with self.assertRaisesRegex(ValueError,pattern):
-                placement_for_target({'packages':{'x':{'runs':runs,'tables':[]}}},g,2700,True)
+        plan={'packages':{'x':{'runs':[[4056,2],[1056,1]],'tables':[]}}}
+        mapped,count=placement_for_target(plan,g,2700,True)
+        self.assertEqual(mapped['packages']['x']['runs'],[[2056,2],[1056,1]])
+        self.assertEqual(count,1)
+        self.assertEqual(plan['packages']['x']['runs'],[[4056,2],[1056,1]])
+
+    def test_modulo_bumps_past_partial_tail(self):
+        g=dict(fpg=1000,ncg=3,frag=8)
+        plan={'packages':{'x':{'runs':[[2696,2]],'tables':[]}}}
+        mapped,count=placement_for_target(plan,g,2700,True)
+        self.assertEqual(mapped['packages']['x']['runs'],[[696,2]])
+        self.assertEqual(count,1)
+
+    def test_bump_skips_retained_allocations_and_planned_tables(self):
+        g=dict(fpg=128,ncg=4,frag=8)
+        # CG1 has retained allocation at local fragments 32..39.
+        maps={cg:(128,bytearray([255]*16)) for cg in range(4)}
+        maps[1][1][4]=0
+        # Existing in-range table occupies the same offset in CG2.
+        plan={'packages':{'x':{'runs':[[672,2]],'tables':[[1,12,288]]}}}
+        mapped,count=placement_for_target(plan,g,512,True,free_maps=maps)
+        self.assertEqual(mapped['packages']['x']['runs'],[[416,2]])
+        self.assertEqual(mapped['packages']['x']['tables'],[[1,12,288]])
+        self.assertEqual(count,1)
+        self.assertEqual(maps[1][1][4],0)
+        self.assertEqual(maps[3][1][4],255)
+
+    def test_bump_can_move_in_range_extent_if_occupied(self):
+        g=dict(fpg=128,ncg=3,frag=8)
+        maps={cg:(128,bytearray([255]*16)) for cg in range(3)}
+        maps[1][1][4]=0
+        plan={'packages':{'x':{'runs':[[160,1]],'tables':[]}}}
+        with self.assertRaisesRegex(ValueError,'retained allocation'):
+            placement_for_target(plan,g,384,False,free_maps=maps)
+        mapped,count=placement_for_target(plan,g,384,True,free_maps=maps)
+        self.assertEqual(mapped['packages']['x']['runs'],[[288,1]])
+        self.assertEqual(count,1)
+
+    def test_bump_fails_when_all_candidates_occupied(self):
+        g=dict(fpg=128,ncg=3,frag=8)
+        maps={cg:(128,bytes(16)) for cg in range(3)}
+        plan={'packages':{'x':{'runs':[[416,1]],'tables':[]}}}
+        with self.assertRaisesRegex(ValueError,'no collision-free CG'):
+            placement_for_target(plan,g,384,True,free_maps=maps)
+
+    def test_bump_preserves_original_indirect_and_avoids_zero_address(self):
+        g=dict(fpg=128,ncg=3,frag=8)
+        plan={'packages':{'x':{'runs':[[384,1]],'tables':[[1,12,128]]}}}
+        mapped,count=placement_for_target(plan,g,384,True)
+        self.assertEqual(mapped['packages']['x']['runs'],[[256,1]])
+        self.assertEqual(mapped['packages']['x']['tables'],[[1,12,128]])
+        self.assertEqual(count,1)
 
     def test_exact_placement_is_unchanged(self):
         g=dict(fpg=1000,ncg=3,frag=8)
