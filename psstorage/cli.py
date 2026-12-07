@@ -29,6 +29,8 @@ def management(argv):
     volume_template.add_parser(sub)
     a = sub.add_parser('info', help='validate encrypted header and show UFS2 geometry')
     a.add_argument('source')
+    a = sub.add_parser('export-image', help='export a decrypted image without dm-crypt')
+    a.add_argument('source'); a.add_argument('output')
     a = sub.add_parser('mount', help='mount an image or block device (read-only by default)')
     a.add_argument('source'); a.add_argument('target')
     a.add_argument('--fuse-bin', help='path to upstream fuse-ufs binary')
@@ -101,7 +103,12 @@ def management(argv):
         a.add_argument('--json', action='store_true', help='machine-readable output (default)')
     args = p.parse_args(argv)
     try:
-        if args.command == 'template':
+        if args.command == 'export-image':
+            from .export import export_image
+            result = export_image(args.source, args.output)
+        elif sys.platform == 'darwin' and args.command not in ('info', 'verify'):
+            raise RuntimeError('managed mounts and writes on macOS are not implemented; use export-image and fuse-ufs directly')
+        elif args.command == 'template':
             result = volume_template.command(args)
         elif args.command == 'info':
             with RawReader(args.source) as r:
@@ -145,7 +152,7 @@ def management(argv):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'open', 'unlock', 'close', 'lock', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore', 'template'):
+    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'export-image', 'mount', 'status', 'umount', 'unmount', 'open', 'unlock', 'close', 'lock', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore', 'template'):
         from .privilege import elevate_if_needed
         try:
             elevate_if_needed(sys.argv[1:])
@@ -153,7 +160,7 @@ def main():
             sys.exit(f'error: {e}')
         return management(sys.argv[1:])
     if len(sys.argv) == 1 or sys.argv[1] in ('-h', '--help'):
-        print('Management: psstorage {info,mount,status,umount,open,close,bgft-cleanup,list,backup,verify,restore,template} --help')
+        print('Management: psstorage {info,export-image,mount,status,umount,open,close,bgft-cleanup,list,backup,verify,restore,template} --help')
         print('Diagnostics: psstorage SOURCE {probe,sample} --help')
         if len(sys.argv) == 1:
             return
