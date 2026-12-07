@@ -115,6 +115,13 @@ launched. Six empty PS5 support directories acquired new inode identities.
 The operator also confirmed modulo relocation of a package extent from CG134
 (to CG60 under the implemented 74-group modulo policy).
 
+**Unsupported PS4 cross-volume restoration:** The historical
+`--package-identity-only --allow-cross-volume-identity` experiment did not
+produce a usable PS4 installation on an independently formatted volume,
+even with exact package placement. These hidden research switches are not
+a supported alternative to restoring the original-lineage template.
+Use the archive-driven restore workflow instead.
+
 These observations support a volume-lineage dependency, not a decoded
 package authentication mechanism. Modulo package extent relocation has an
 operator-reported successful native test; collision-driven CG advancement
