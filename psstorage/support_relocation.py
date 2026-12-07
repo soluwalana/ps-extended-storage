@@ -1,4 +1,4 @@
-"""Experimental relocation of a directory-only, out-of-range ps5 support tree.
+"""Guarded relocation of a directory-only, out-of-range ps5 support tree.
 
 Only the disposable staging clone may be modified. Never relax the ordinary
 truncation audit or alter native identities of archived PS4 objects.
