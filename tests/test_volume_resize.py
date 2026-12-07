@@ -2,12 +2,28 @@ import unittest
 import struct
 from psstorage.volume_resize import (target_geometry, placement_for_target,
                                     frag_counts, sony_record, change_group, crc32c,
-                                    validate_truncation, validate_write_plan, verify_resize_writes)
+                                    validate_truncation, validate_write_plan, verify_resize_writes,
+                                    use_modulo_placement)
 from types import SimpleNamespace
 from psstorage.extended import CAPACITY_OFFSET
 from psstorage.volume_capture import F,B
 
 class ResizeTests(unittest.TestCase):
+    def test_modulo_policy_is_automatic_only_for_smaller_targets(self):
+        self.assertTrue(use_modulo_placement(500107862016,256641603584))
+        self.assertFalse(use_modulo_placement(500107862016,500107862016))
+        self.assertFalse(use_modulo_placement(500107862016,1000000000000))
+        self.assertTrue(use_modulo_placement(500107862016,500107862016,True))
+
+    def test_automatic_shrink_policy_wraps_only_out_of_range_extents(self):
+        g=dict(fpg=1000,ncg=3,frag=8)
+        plan={'packages':{'x':{'runs':[[56,2],[4056,2]],'tables':[[1,12,4080]]}}}
+        mapped,count=placement_for_target(plan,g,2700,use_modulo_placement(5000,3000))
+        self.assertEqual(mapped['packages']['x']['runs'],[[56,2],[1056,2]])
+        self.assertEqual(mapped['packages']['x']['tables'],[[1,12,1080]])
+        self.assertEqual(count,2)
+        self.assertEqual(plan['packages']['x']['runs'],[[56,2],[4056,2]])
+
     def test_native_geometry(self):
         old=dict(size_bytes=500107862016,fpg=425984,fsize=8192,frag=8,dblkno=864,ncg=144)
         new,frags=target_geometry(old,256641603584)
