@@ -11,6 +11,15 @@ def number(s):
     if n < 0: raise argparse.ArgumentTypeError('must be nonnegative')
     return n
 
+def mount_access(parser, write_help):
+    access = parser.add_mutually_exclusive_group()
+    access.add_argument('--ro', '--read-only', dest='read_write', action='store_false',
+                        help='open read-only (default)')
+    access.add_argument('--rw', '--read-write', dest='read_write', action='store_true',
+                        help=write_help)
+    parser.set_defaults(read_write=False)
+
+
 def management(argv):
     from . import mount as manager
     from .extended import derive, inspect, read_master
@@ -23,19 +32,17 @@ def management(argv):
     a = sub.add_parser('mount', help='mount an image or block device (read-only by default)')
     a.add_argument('source'); a.add_argument('target')
     a.add_argument('--fuse-bin', help='path to upstream fuse-ufs binary')
-    a.add_argument('--profile', choices=['ps5'], help='explicit experimental SonyUFS profile')
+    a.add_argument('--profile', choices=['ps5'], help='select the SonyUFS filesystem profile')
     a.add_argument('--allocator', choices=['default', 'sony'], default='default',
-                   help='experimental Sony PS4/PS5 region allocation (requires --rw --profile ps5)')
+                   help='Sony PS4/PS5 region allocation (requires --rw --profile ps5)')
     a.add_argument('--writeback-mib', type=int, help='ordered writeback epoch size in MiB (0 disables; driver default 128)')
     a.add_argument('--sync-writeback', action='store_true', help='disable asynchronous epoch submission for comparison')
     a.add_argument('--mount-timeout', type=float, help='FUSE startup timeout in seconds (PS5: 180, ordinary UFS: 15)')
-    a.add_argument('--rw', '--read-write', dest='read_write', action='store_true',
-                   help='EXPERIMENTAL: permit writes to an image or offline PS5 block device')
+    mount_access(a, 'mount an image or offline PS5 block device read/write')
     a.add_argument('--allow-other', action='store_true', help='allow other users subject to original permissions')
     a = sub.add_parser('open', aliases=['unlock'], help='open a decrypted block mapping without FUSE')
     a.add_argument('source')
-    a.add_argument('--rw', '--read-write', dest='read_write', action='store_true',
-                   help='EXPERIMENTAL: permit raw writes to offline backing storage')
+    mount_access(a, 'permit raw writes to offline backing storage')
     a = sub.add_parser('close', aliases=['lock'], help='close a standalone mapping by its original source')
     a.add_argument('source')
     sub.add_parser('status', help='list managed mounts and standalone mappings')
@@ -59,24 +66,26 @@ def management(argv):
             a.add_argument('--output', required=True)
             a.add_argument('--dry-run', action='store_true')
             a.add_argument('--checkpoint-mib', type=int, default=256, help='durable transfer checkpoint interval in MiB (default: 256)')
+            # Retain historical research switches for compatibility, but keep
+            # them out of the normal archive-driven CLI.
             a.add_argument('--preserve-inode-identity', action='store_true',
-                           help='capture or restore exact native inode numbers and generations (automatic for managed PS4 backups)')
+                           help=argparse.SUPPRESS)
         if op == 'restore':
             a.add_argument('--force', action='store_true',
                            help='BLOCK DEVICE ONLY: replace an incompatible drive with the original verified PS4 template; destroys existing contents')
             a.add_argument('--yes', action='store_true',
                            help='BLOCK DEVICE ONLY: skip final interactive replacement confirmation; requires --force')
             a.add_argument('--experiment-modulo-placement', action='store_true',
-                           help='Compatibility option: enable modulo package CG placement explicitly; automatic on smaller targets')
+                           help=argparse.SUPPRESS)
             a.add_argument('--work-dir', help='host staging directory for forced block-device replacement')
             a.add_argument('--fuse-bin', help='driver executable for direct block-device restore')
             a.add_argument('--exact-placement', metavar='PLAN',
-                           help='experimental: replay native PS4 data and indirect block addresses from JSON; requires inode preservation and --readback; cross-volume requires package-only identity')
+                           help=argparse.SUPPRESS)
             a.add_argument('--package-identity-only', action='store_true',
-                           help='preserve exact inode identity only for package files and their hardlinks; requires --preserve-inode-identity')
+                           help=argparse.SUPPRESS)
             a.add_argument('--allow-cross-volume-identity', action='store_true',
-                           help='experimental: allow different filesystem IDs with matching geometry; requires --preserve-inode-identity')
-            a.add_argument('--support-source', help='original managed PS4 source mount for exact support directory metadata; requires --preserve-inode-identity')
+                           help=argparse.SUPPRESS)
+            a.add_argument('--support-source', help=argparse.SUPPRESS)
             a.add_argument('--resume', action='store_true', help='continue a journaled restore on the same backing storage')
             a.add_argument('--readback', action='store_true', help='also hash destination files once after flushing')
             bgft = a.add_mutually_exclusive_group()
@@ -107,7 +116,7 @@ def management(argv):
             result = {'closed': args.source}
         elif args.command == 'mount':
             if args.read_write:
-                print('WARNING: experimental UFS writes can corrupt the backing storage; keep a verified backup.',
+                print('WARNING: writable mount; keep a verified backup and do not modify the backing storage concurrently.',
                       file=sys.stderr)
             result = manager.mount(args.source, args.target, args.fuse_bin, args.allow_other,
                                    read_write=args.read_write, **({'profile': args.profile} if args.profile else {}),

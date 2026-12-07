@@ -192,9 +192,11 @@ class RawMappingTests(unittest.TestCase):
     def test_cli_aliases(self):
         from psstorage.cli import management
         for command in ('open', 'unlock'):
-            with patch.object(mount, 'open_mapping', return_value={}) as opened:
-                management([command, '/image', '--rw'])
-                opened.assert_called_once_with('/image', read_write=True)
+            for flags, rw in (([], False), (['--ro'], False), (['--read-only'], False),
+                              (['--rw'], True), (['--read-write'], True)):
+                with self.subTest(command=command, flags=flags), patch.object(mount, 'open_mapping', return_value={}) as opened:
+                    management([command, '/image', *flags])
+                    opened.assert_called_once_with('/image', read_write=rw)
         for command in ('close', 'lock'):
             with patch.object(mount, 'close_mapping') as closed:
                 management([command, '/image'])
@@ -328,10 +330,35 @@ class WriteGuardTests(unittest.TestCase):
 
     def test_cli_flags(self):
         from psstorage.cli import management
-        for flag in ([], ['--rw'], ['--read-write']):
+        for flag, rw in (([], False), (['--ro'], False), (['--read-only'], False),
+                         (['--rw'], True), (['--read-write'], True)):
             with self.subTest(flag=flag), patch.object(mount, 'mount', return_value={}) as m:
                 management(['mount', '/image', '/target', *flag])
-                m.assert_called_once_with('/image', '/target', None, False, read_write=bool(flag))
+                m.assert_called_once_with('/image', '/target', None, False, read_write=rw)
+
+    def test_cli_rejects_conflicting_access_modes(self):
+        from psstorage.cli import management
+        from contextlib import redirect_stderr
+        from io import StringIO
+        for command in (['mount', '/image', '/target'], ['open', '/image']):
+            with self.subTest(command=command), redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    management([*command, '--ro', '--rw'])
+                self.assertEqual(error.exception.code, 2)
+
+    def test_public_restore_help_hides_legacy_research_switches(self):
+        from psstorage.cli import management
+        from contextlib import redirect_stdout
+        from io import StringIO
+        with redirect_stdout(StringIO()) as output:
+            with self.assertRaises(SystemExit) as error:
+                management(['restore', '--help'])
+        self.assertEqual(error.exception.code, 0)
+        for flag in ('--exact-placement', '--package-identity-only',
+                     '--allow-cross-volume-identity', '--preserve-inode-identity',
+                     '--support-source', '--experiment-modulo-placement'):
+            self.assertNotIn(flag, output.getvalue())
+        self.assertIn('--force', output.getvalue())
 
     def test_profile_timeout_cli(self):
         from psstorage.cli import management
