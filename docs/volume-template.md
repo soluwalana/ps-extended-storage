@@ -191,10 +191,11 @@ diagnosis. The device must be a whole disk without dependent devices; the
 operator must select the correct physical disk. A write interrupted after
 deployment begins can leave the target unusable.
 
-Forced replacement supports smaller raw capacities experimentally. Growth is
-not implemented. The verified staging image is shrunk before title restoration;
-retained inode numbers and data offsets are never relocated. All allocation
-bounds and ownership must pass. See the resize experiment below. PS5-only direct restores require an already formatted
+Forced replacement supports smaller raw capacities. Growth is not implemented.
+The verified staging image is shrunk before title restoration; eligible empty
+support directories and package extents may be relocated. Archived PS4 inode
+identities remain fixed. All allocation bounds and ownership must pass. See the
+smaller-drive section below. PS5-only direct restores require an already formatted
 valid volume and do not use a PS4 template. One PS4 title per direct restore
 is supported. Manual overrides and resume remain available on managed mounts.
 
@@ -207,41 +208,61 @@ The CLI now escalates privileged commands internally when invoked as a normal us
 Native PS4 tasks use hexadecimal identifiers and flat regular-file inventories. PDB storage and secondary lengths are preserved separately, including padding. Owned task directories are archived in full; task-local JSON and PBM snapshots are opaque evidence rather than installed package descriptors. Exact package placement excludes task-local delta files. Display names require matching base content identity. Known orphan tasks remain in the stripped template and are recorded in its manifest; unresolved tasks still block extraction. The explicit post-transfer cleanup and Magicka sanitizer remain restricted to pair-only tasks. Older archives missing newly discovered task files require fresh backup rather than resume enrichment.
 
 
-## Smaller-drive replacement and modulo placement (experimental)
+## Smaller-drive replacement and collision-aware modulo placement
 
 Use the ordinary restore command with --force on an incompatible target.
 Its actual byte capacity is read from the block device. A smaller target
 causes the template to be cloned and shrunk on host storage before the
-ordinary exact restore; the physical target is untouched until that staged
-restore and clean-unmount verification succeed. --dry-run audits the
-template and checks the new bounds without changing the drive.
+ordinary restore; the physical target is untouched until staged restore,
+clean-unmount verification and final interactive confirmation succeed.
+
+    psstorage restore --source /mnt/devdrive/fuse-backups \
+        --output "$DEVICE" --force CUSA00473
+
+--yes with --force skips the final interactive confirmation. --dry-run
+never writes the target; when support relocation is required it verifies
+the support inventory and archive inode bounds but defers the complete
+truncation and placement audit until staging cleanup.
 
 For the observed 500 GB -> 256 GB geometry, 144 CGs become 74, with 231488
 fragments in the final group. Dropped groups must have no live inodes or
-allocations apart from their reserved structures. Retained inode numbers,
-generations, encryption header, fs_id, and physical sector offsets do not
-change. The final CG's fragment and cluster maps, global summary, geometry
-and checksums of primary and alternate SBs, and raw capacity record are
-updated. Only changed metadata sectors are encrypted with the original
-key/tweak. The inode-3 record array is shortened, vacated slots zeroed,
-opaque old tail preserved at its absolute offsets, and changed records
-rebuilt with the existing eager allocator policy (including the observed
-H0 terminal-fragment convention). This tail policy is an experiment, not
-an independently established native resize algorithm.
+allocations apart from their reserved structures after permitted cleanup.
+An entirely out-of-range, directory-only ps5 support tree can be removed
+from the disposable clone and recreated after exact PS4 restoration. Its
+metadata is retained and old/new inode numbers are reported. Other retained
+objects, file-bearing trees, mixed in-range/out-of-range trees, and trees
+referenced by the selected PS4 archive are not eligible for relocation.
 
-Default exact placement fails if any selected inode or payload address is
-outside the target. For a separate experiment, add:
+The original volume encryption header and fs_id are unchanged. The final
+CG fragment and cluster maps, global summary, geometry and checksums of
+primary and alternate SBs, and raw capacity record are updated. Only changed
+metadata sectors are encrypted with the original key/tweak. The inode-3
+record array is shortened, vacated slots zeroed, opaque old tail preserved
+at its absolute offsets, and changed records rebuilt using the existing
+eager allocator policy. This is not an independently established general
+native resize algorithm.
 
-    --experiment-modulo-placement
+Smaller targets automatically enable collision-aware package placement,
+including compatible previously downsized volumes. All usable original
+package data and indirect-table addresses are reserved first. Each remaining
+extent tries its source CG modulo target_ncg, then successive CGs cyclically.
+Candidates that overlap retained or planned allocation, land at address zero,
+or cross the shortened final group are skipped. Intra-CG offsets, run lengths
+and logical positions remain unchanged; larger blocked runs are assigned first.
+If no candidate exists, restore fails. This is a bounded greedy placement
+policy, not a general packing solver. The final writer still checks exact
+allocation and fails on any newly introduced conflict. Archived PS4 inode
+numbers/generations are never wrapped; out-of-range archive identities fail.
+The archived placement plan remains unchanged.
 
-This changes the package data and indirect table CG indices to
-source_cg % target_ncg while retaining the local fragment offset. In-range
-CGs do not change. Inode identities are never wrapped; out-of-range inode
-numbers, a run extending beyond the partial final group, overlapping
-translated extents, reserved-space conflicts or live allocations fail.
-The original archived plan is never modified. This is not a portability
-guarantee: it is a deliberately explicit experiment in physical placement.
---force is still required to replace an incompatible target. A compatible
-existing smaller volume can use the modulo option without reformatting.
+The legacy --experiment-modulo-placement flag remains accepted and is
+redundant when downsizing. Same-size restoration without the flag continues
+to demand original package placement. Growth is not implemented.
 
-The smaller-drive path has not yet been validated on a native console.
+Native evidence (2026-12-06): the original-lineage LBP restoration on the
+256.64 GB Samsung target was recognized, transferred back to internal storage,
+and launched successfully, including relocation of six empty PS5 support
+directories. LBP's package extents were already in range. Actual remapping
+of package extents (including collision-driven CG bumps) has not yet been
+validated on a native console, despite being enabled by default on smaller
+targets. Native acceptance must not be inferred from Linux readback.
