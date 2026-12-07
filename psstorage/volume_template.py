@@ -291,10 +291,11 @@ def restore_image(template, source, output, mountpoint, title, placement, ps5_ti
         finally:
             manager.unmount(str(mountpoint))
     if target_size is not None and target_size!=clone['volume']['geometry']['size_bytes']:
-        from .volume_resize import shrink_image
+        from .volume_resize import shrink_image, use_modulo_placement
         if not isinstance(placement,dict):
             placement=json.loads(Path(placement).read_text())
-        final,placement,resize_report=shrink_image(output,master,target_size,archive,placement,experiment_modulo)
+        modulo=use_modulo_placement(clone['volume']['geometry']['size_bytes'],target_size,experiment_modulo)
+        final,placement,resize_report=shrink_image(output,master,target_size,archive,placement,modulo)
         clone['volume']=final
 
     def restore_batch(titles, exact):
