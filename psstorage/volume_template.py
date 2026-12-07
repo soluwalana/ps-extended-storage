@@ -280,9 +280,9 @@ def restore_image(template, source, output, mountpoint, title, placement, ps5_ti
     if support_relocation:
         from .support_relocation import remove_from_clone
         from .volume_resize import target_geometry
-        require(experiment_modulo and target_size is not None and
+        require(target_size is not None and
                 target_size<clone['volume']['geometry']['size_bytes'],
-                'support relocation requires experimental shrink')
+                'support relocation requires smaller-capacity shrink')
         newg,_=target_geometry(clone['volume']['geometry'],target_size)
         manager.mount(str(output),str(mountpoint),fuse_bin,
                       read_write=True,profile='ps5',allocator='sony')
