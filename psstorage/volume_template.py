@@ -335,7 +335,7 @@ def restore_image(template, source, output, mountpoint, title, placement, ps5_ti
 
 
 def add_parser(sub):
-    parser = sub.add_parser('template', help='experimental native empty volume templates')
+    parser = sub.add_parser('template', help='capture, verify, instantiate and restore original-lineage volume templates')
     ops = parser.add_subparsers(dest='template_op', required=True)
     a = ops.add_parser('capture', help='capture a clean native empty encrypted image')
     a.add_argument('--source', required=True)
@@ -346,11 +346,11 @@ def add_parser(sub):
     a.add_argument('--source', required=True)
     a.add_argument('--output', required=True)
     a = ops.add_parser('restore', help='instantiate, mount and restore one PS4 title plus optional PS5 titles')
-    a.add_argument('--template', help='override template directory for legacy archives')
+    a.add_argument('--template', help=argparse.SUPPRESS)
     a.add_argument('--source', required=True, help='title archive library')
     a.add_argument('--output', required=True, help='new regular image file')
     a.add_argument('--mountpoint', required=True, help='existing empty directory')
-    a.add_argument('--placement', help='override placement plan for legacy archives')
+    a.add_argument('--placement', help=argparse.SUPPRESS)
     a.add_argument('--fuse-bin')
     a.add_argument('--ps5', nargs='+', default=[], metavar='PPSA')
     a.add_argument('title', help='one CUSA title')
