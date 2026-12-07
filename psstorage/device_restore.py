@@ -84,13 +84,17 @@ def decide(actual, expected, size, force):
     return 'replace'
 
 
-def check_bounds(archive, placement, geometry, size_frags):
+def check_inode_bounds(archive, geometry):
     from .titles import decode_native_identity
     for entry in archive['entries']:
         raw=decode_native_identity(entry['native_identity'])
         ino,=struct.unpack_from('<I',raw,24)
         require(ino<geometry['ncg']*geometry['ipg'],
                 'required inode outside destination: '+entry['path'])
+
+
+def check_bounds(archive, placement, geometry, size_frags):
+    check_inode_bounds(archive,geometry)
     frag=geometry['frag']
     for rel,layout in placement['packages'].items():
         require(all(first+count*frag<=size_frags for first,count in layout['runs']) and
@@ -175,7 +179,8 @@ def deploy(image, requested, binding, *, assume_yes=False):
 def restore_device(args):
     from .titles import archives, command as title_command
     from .volume_resize import (target_geometry, placement_for_target, plan_resize,
-                                RetainedInodesOutsideTarget, use_modulo_placement)
+                                RetainedInodesOutsideTarget, use_modulo_placement, Decoded)
+    from .volume_capture import Layout
     # Direct restore chooses identity and placement from authoritative archives.
     # Existing experimental manual overrides remain available on managed mounts.
     require(not any(getattr(args,k,None) for k in
@@ -229,9 +234,16 @@ def restore_device(args):
             except ValueError as exc:
                 invalid=str(exc)
             if ps4 and compatible(actual,expected):
-                sb=read_aligned(reader,derive(reader,master),0x10000,8192)
+                key=derive(reader,master)
+                sb=read_aligned(reader,key,0x10000,8192)
                 size_frags=struct.unpack_from('<q',sb,1080)[0]
-                in_place_plan,moves=placement_for_target(placement,actual['geometry'],size_frags,modulo)
+                check_inode_bounds(archive,actual['geometry'])
+                free_maps=None
+                if modulo:
+                    layout=Layout(Decoded(reader,key),actual).scan(set())
+                    free_maps={cg:row[:2] for cg,row in enumerate(layout.maps)}
+                in_place_plan,moves=placement_for_target(placement,actual['geometry'],size_frags,
+                                                         modulo,free_maps=free_maps)
                 check_bounds(archive,in_place_plan,actual['geometry'],size_frags)
         action=decide(actual,expected,initial[2],args.force)
         report=dict(target=target,bytes=initial[2],action=action,actual=actual,
@@ -240,8 +252,7 @@ def restore_device(args):
         support_relocation=None
         if action=='replace' and initial[2]<expected['geometry']['size_bytes']:
             newg,frags=target_geometry(expected['geometry'],initial[2])
-            candidate,moves=placement_for_target(placement,newg,frags,modulo)
-            check_bounds(archive,candidate,newg,frags)
+            check_inode_bounds(archive,newg)
             # Full retained-ownership and proposed-placement audit, read-only.
             template_image,_=vt.load_template(template)
             vt.verify(template,master)
@@ -257,15 +268,15 @@ def restore_device(args):
                                    source_cg_count=expected['geometry']['ncg'],
                                    target_cg_count=newg['ncg'],
                                    final_cg_fragments=frags-(newg['ncg']-1)*newg['fpg'],
-                                   remapped_extents=moves,
+                                   remapped_extents=None,
                                    support_relocation=[dict(path=p,old_inode=inode_number(v))
                                                        for p,v in sorted(support_relocation.items())],
-                                   validation='conditional: full truncation and extent audit after staging cleanup')
+                                   validation='conditional: full truncation and collision-aware placement after staging cleanup')
             report['resize']=resize_report
         elif ps4 and action=='in-place':
             report['remapped_extents']=moves
         if args.dry_run:
-            validation=('support tree and archive bounds checked; full shrink audit deferred until staging cleanup'
+            validation=('support tree and archive inode bounds checked; full shrink and placement audit deferred until staging cleanup'
                         if support_relocation else
                         'identity and bounds checked; resize ownership checked where applicable; allocation conflicts checked during restore')
             return dict(report,status='dry-run',validation=validation)
