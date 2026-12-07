@@ -293,6 +293,19 @@ and at least the relocated package extent's original absolute address are
 not required for acceptance of this installation. It is not evidence that
 arbitrary package extent placement is accepted.
 
+### Failed manual PS4 cross-volume experiment
+
+The historical combination `--package-identity-only --allow-cross-volume-identity`
+permits a manual research replay of package inode identity requests against
+a different filesystem ID, with matching inode geometry. This does not
+reconstruct the original volume lineage. QZ2/QZ3 demonstrated that the
+resulting PS4 installation was not recognized by the console, even with
+exact native package data and indirect-table placement. These flags are
+retained as hidden research/compatibility controls, not as a supported PS4
+restoration procedure. Use automatic original-lineage template restoration.
+The experiment does not independently establish whether package-only
+identity replay would succeed within the original lineage.
+
 The independent-lineage failure despite matching package inode records
 and physical placement supports an association with volume lineage or
 other metadata/state that varies with formatting. The exact binding,
