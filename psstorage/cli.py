@@ -67,7 +67,7 @@ def management(argv):
             a.add_argument('--yes', action='store_true',
                            help='BLOCK DEVICE ONLY: skip final interactive replacement confirmation; requires --force')
             a.add_argument('--experiment-modulo-placement', action='store_true',
-                           help='EXPERIMENTAL: wrap package CG indices modulo target CG count and relocate a verified out-of-range empty ps5 support tree; preserve archived PS4 inode identities')
+                           help='EXPERIMENTAL: wrap out-of-range package data/table CG indices modulo target CG count; preserve archived PS4 inode identities')
             a.add_argument('--work-dir', help='host staging directory for forced block-device replacement')
             a.add_argument('--fuse-bin', help='driver executable for direct block-device restore')
             a.add_argument('--exact-placement', metavar='PLAN',
