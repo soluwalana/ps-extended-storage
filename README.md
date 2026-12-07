@@ -1,10 +1,11 @@
 # ps-storage
 
-Read-only-by-default Linux toolkit for PS4/PS5 USB extended storage research and file-level backups. Uses Linux dm-crypt and a SonyUFS-capable fuse-ufs build rather than a new filesystem driver. Does not decrypt packages or process licenses.
+Linux toolkit for PS4/PS5 USB extended storage file-level backups and additional research. 
+Uses Linux dm-crypt and a SonyUFS-capable fuse-ufs build rather than a new filesystem driver. Does not decrypt packages or process licenses.
 
 ## Installation
 
-Python 3.10+, Linux, cryptsetup, util-linux (losetup, umount), and [fuse-ufs](https://github.com/realchonk/fuse-ufs) built for Linux/FUSE3. Ubuntu example:
+Python 3.10+, Linux, cryptsetup, util-linux (losetup, umount), and [fuse-ufs](https://github.com/soluwalana/fuse-ufs) built for Linux/FUSE3. Ubuntu example:
 
 ```sh
 sudo apt install cryptsetup util-linux fuse3 libfuse3-dev pkg-config
@@ -14,7 +15,7 @@ pip install -e .
 python -m unittest discover -s tests -v
 ```
 
-For native PS4 restoration, use the companion [SonyUFS driver changes](https://github.com/soluwalana/fuse-ufs/pull/7); an unmodified upstream build may lack the required native metadata and placement interfaces. Build fuse-ufs separately with Rust >= 1.90 and `make`, then either install it or pass the absolute path to `fuse-ufs-bin`. Mount management requires root. The CLI automatically invokes sudo when needed, using the current Python/venv and preserving only the exported PS_DRIVE_KEY and resolved FUSE driver path. Invoke psstorage directly (without an outer sudo). `info` needs only read access to the source; archive verification does not elevate. Sudo policy must permit the command and the narrow environment preservation.
+Build fuse-ufs separately with Rust >= 1.90 and `make`, then either install it or pass the absolute path to `fuse-ufs-bin`. Mount management requires root. The CLI automatically invokes sudo when needed, using the current Python/venv and preserving only the exported PS_DRIVE_KEY and resolved FUSE driver path. Invoke psstorage directly (without an outer sudo). `info` needs only read access to the source; archive verification does not elevate. Sudo policy must permit the command and the narrow environment preservation.
 
 ## Usage
 
