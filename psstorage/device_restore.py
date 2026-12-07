@@ -175,7 +175,7 @@ def deploy(image, requested, binding, *, assume_yes=False):
 def restore_device(args):
     from .titles import archives, command as title_command
     from .volume_resize import (target_geometry, placement_for_target, plan_resize,
-                                RetainedInodesOutsideTarget)
+                                RetainedInodesOutsideTarget, use_modulo_placement)
     # Direct restore chooses identity and placement from authoritative archives.
     # Existing experimental manual overrides remain available on managed mounts.
     require(not any(getattr(args,k,None) for k in
@@ -212,6 +212,8 @@ def restore_device(args):
     manager.check_state_dir()
     requested=args.output
     initial=target_snapshot(requested)
+    if ps4:
+        modulo=use_modulo_placement(expected['geometry']['size_bytes'],initial[2],modulo)
     # Serialize direct restore operations for this device. Existing mount
     # management additionally checks its registry and kernel attachments.
     lock=manager.STATE/('.device-restore-'+str(initial[1])+'.lock')
