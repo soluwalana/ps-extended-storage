@@ -1,4 +1,4 @@
-# Experimental original-lineage PS4 volume templates
+# Original-lineage PS4 volume templates
 
 QZ1 and QZ4 establish successful original-lineage LBP restoration, including
 coexistence with ordinary PS5 restores. Cross-lineage QZ2 failed despite
@@ -151,9 +151,11 @@ the common exclusively owned case; shared payloads may require temporary
 copying and are not silently omitted. The encrypted template may contain
 non-payload metadata or residual non-package bytes; keep it private.
 
-This initial extractor is deliberately limited to the sampled 64 KiB / 8 KiB
-Sony geometry and current dense PS4 placement replay. The complete extraction
-and console restore from a populated source require native validation.
+The extractor is limited to the sampled 64 KiB / 8 KiB Sony geometry and
+current dense PS4 placement replay. The automatically associated stripped
+LBP template has now passed native restoration to a smaller device; see the
+native validation section below. General title and geometry coverage is not
+established.
 
 
 ## Direct drive restore and explicit replacement
@@ -185,8 +187,10 @@ replacement is required.** It does not overwrite a compatible drive merely
 because force was supplied, bypass mount/partition/dependency checks, or
 bypass allocation conflicts. The tool first builds a complete restored image
 on host storage and verifies it using the normal image workflow. Only then
-does it open the same target exclusively, write the entire image including
-zero regions, flush, and read back its SHA-256. A failed stage is retained for
+does it ask for final affirmative confirmation (unless --yes was explicitly
+supplied with --force), revalidate device identity/capacity, open the target
+exclusively, write the entire image including zero regions, flush, and read
+back its SHA-256. A failed stage is retained for
 diagnosis. The device must be a whole disk without dependent devices; the
 operator must select the correct physical disk. A write interrupted after
 deployment begins can leave the target unusable.
@@ -266,3 +270,38 @@ directories. LBP's package extents were already in range. Actual remapping
 of package extents (including collision-driven CG bumps) has not yet been
 validated on a native console, despite being enabled by default on smaller
 targets. Native acceptance must not be inferred from Linux readback.
+
+## Native validation and interpretation (2026-12-06)
+
+| Scenario | Native result |
+|---|---|
+| QZ1: original lineage, exact PS4 identity and placement | LBP recognized, transferred, launched; existing save/gameplay reported |
+| QZ2/QZ3: independent lineage, exact package identity and placement | No games recognized |
+| Mixed PS4/PS5 original-lineage restoration | Successful |
+| 500,107,862,016 → 256,641,603,584 byte original-lineage LBP restore | Recognized, transferred to internal storage and launched |
+
+The last test used a 74-CG destination in place of the original 144-CG
+template. The out-of-range CG136 contained six directory inodes belonging
+to the empty ps5 support hierarchy. Those directories were recreated inside
+the destination; all archived PS4 inode identities and package extent
+addresses were preserved. This is direct evidence that raw capacity, total
+CG count and the original identities of these support directories are not
+required for acceptance of this installation. It is not evidence that
+arbitrary package extent placement is accepted.
+
+The independent-lineage failure despite matching package inode records
+and physical placement supports an association with volume lineage or
+other metadata/state that varies with formatting. The exact binding,
+including whether it is inside an encrypted package, accompanying
+metadata, or console-side state, has not been determined. No package
+checksum or authentication field has been identified or modified.
+The separate [on-disk research record](https://github.com/soluwalana/fuse-ufs/blob/research/lbp-restore/docs/ps5-on-disk-research.md)
+contains the detailed observations and caveats.
+
+The implemented collision-aware placement policy can move package extents
+when necessary, but native success with genuinely changed addresses is
+not yet demonstrated. Preserve original verified archives and treat new
+titles, device geometries and firmware combinations as further validation
+cases. Full regression execution on the final branch and independent
+post-restore capture of the downsized volume have not been established
+by the reported console test.
