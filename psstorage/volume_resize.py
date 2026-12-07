@@ -77,38 +77,75 @@ def use_modulo_placement(source_size,target_size,explicit=False):
     return bool(explicit or target_size<source_size)
 
 
-def placement_for_target(plan,geometry,frags,modulo=False):
-    """Map CG index modulo target ncg, retaining the local fragment offset.
+def placement_for_target(plan,geometry,frags,modulo=False,*,free_maps=None):
+    """Preserve free original extents first, then wrap and probe CGs.
 
-    Never mutate archived plan, never change inode numbers/generations.
-    Only out-of-range CG indices wrap. A short last CG or collisions fail.
+    Keep each run's length, intra-CG fragment offset and logical position.
+    Never mutate the archive, split runs, or change inode identities.
+    free_maps, when supplied, contains (ndblk, free bitmap) for every CG.
     """
+    from bisect import bisect_left
+
     result=copy.deepcopy(plan)
     fpg,ncg,frag=(geometry[k] for k in ('fpg','ncg','frag'))
-    ranges=[]
-    changed=0
-
-    def translate(ptr,length):
-        nonlocal changed
-        cg,local=divmod(ptr,fpg)
-        require(local+length<=fpg,'package extent crosses original CG')
-        new=(cg%ncg if modulo else cg)*fpg+local
-        require(new+length<=frags,
-                'required package extent outside destination; modulo cannot fit final CG' if modulo else
-                'required package extent outside destination; try --experiment-modulo-placement explicitly')
-        if new!=ptr:
-            changed+=1
-        ranges.append((new,new+length))
-        return new
-
-    for package in result['packages'].values():
+    require(ncg>0 and fpg>0 and frag>0 and
+            (ncg-1)*fpg<frags<=ncg*fpg,'invalid placement target geometry')
+    reserved=[[] for _ in range(ncg)]
+    extents=[]
+    for rel,package in sorted(result['packages'].items()):
         for run in package['runs']:
-            run[0]=translate(run[0],run[1]*frag)
+            extents.append((rel,run,0,run[0],run[1]*frag))
         for table in package['tables']:
-            table[2]=translate(table[2],frag)
-    ranges.sort()
-    require(all(a[1]<=b[0] for a,b in zip(ranges,ranges[1:])),
-            'modulo placement produces overlapping package extents')
+            extents.append((rel,table,2,table[2],frag))
+
+    def available(cg,local,length):
+        first=cg*fpg+local
+        if first<=0 or first+length>frags:
+            return False
+        if free_maps is not None:
+            nd,bitmap=free_maps[cg]
+            if local+length>nd or not free_range(bitmap,local,local+length):
+                return False
+        group=reserved[cg]
+        i=bisect_left(group,(local,))
+        return ((i==0 or group[i-1][1]<=local) and
+                (i==len(group) or local+length<=group[i][0]))
+
+    def reserve(cg,local,length):
+        group=reserved[cg]
+        group.insert(bisect_left(group,(local,)),(local,local+length))
+
+    pending=[]
+    # Reserve original addresses before allowing any wrapped run to take
+    # space from a later in-range run, including indirect blocks.
+    for rel,row,index,ptr,length in extents:
+        cg,local=divmod(ptr,fpg)
+        require(ptr>0 and ptr%frag==0 and length>0 and length%frag==0 and
+                local+length<=fpg,'invalid package extent geometry: '+rel)
+        if cg<ncg and available(cg,local,length):
+            reserve(cg,local,length)
+            continue
+        if not modulo:
+            require(cg<ncg and ptr+length<=frags,
+                    'required package extent outside destination: '+rel)
+            raise ValueError('overlapping package extents or retained allocation: '+rel)
+        pending.append((rel,row,index,ptr,length))
+
+    changed=0
+    # Largest blocked runs first, stable ordering for equal lengths.
+    for rel,row,index,ptr,length in sorted(pending,key=lambda e:-e[4]):
+        cg,local=divmod(ptr,fpg)
+        for step in range(ncg):
+            dest=(cg+step)%ncg
+            if available(dest,local,length):
+                reserve(dest,local,length)
+                row[index]=dest*fpg+local
+                changed+=row[index]!=ptr
+                break
+        else:
+            raise ValueError('no collision-free CG can fit package extent: '+rel+
+                             ' (source CG '+str(cg)+', local fragment '+str(local)+
+                             ', length '+str(length)+')')
     return result,changed
 
 
@@ -207,6 +244,8 @@ def sony_record(old,bitmap,ndblk):
 
 
 def free_range(bitmap,start,end):
+    if start%8==0 and end%8==0:
+        return bitmap[start//8:end//8].count(255)==(end-start)//8
     return all(bitmap[i//8]&(1<<(i%8)) for i in range(start,end))
 
 
@@ -372,7 +411,8 @@ def plan_resize(raw,master,target_size,archive=None,placement=None,modulo=True):
     if archive is not None:
         from .device_restore import check_bounds
         from .placement import load_plan
-        remapped,moves=placement_for_target(placement,newg,size,modulo)
+        free_maps={cg:changed.get(cg,layout.maps[cg][:2]) for cg in range(ncg)}
+        remapped,moves=placement_for_target(placement,newg,size,modulo,free_maps=free_maps)
         check_bounds(archive,remapped,newg,size)
         files={e['path']:(None,e,None) for e in archive['entries'] if e['type']=='file'}
         load_plan(remapped,files,{archive['title_id']})
