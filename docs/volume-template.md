@@ -266,10 +266,12 @@ to demand original package placement. Growth is not implemented.
 Native evidence (2026-12-06): the original-lineage LBP restoration on the
 256.64 GB Samsung target was recognized, transferred back to internal storage,
 and launched successfully, including relocation of six empty PS5 support
-directories. LBP's package extents were already in range. Actual remapping
-of package extents (including collision-driven CG bumps) has not yet been
-validated on a native console, despite being enabled by default on smaller
-targets. Native acceptance must not be inferred from Linux readback.
+directories. The operator confirmed that actual modulo package extent
+relocation occurred from source CG134; with 74 groups the implemented
+policy maps this to CG60. The exact extent type, length, addresses and total
+remap count have not been independently recovered. Collision-driven CG
+advancement, added subsequently, still requires separate native validation.
+Native acceptance must not be inferred from Linux readback.
 
 ## Native validation and interpretation (2026-12-06)
 
@@ -283,10 +285,11 @@ targets. Native acceptance must not be inferred from Linux readback.
 The last test used a 74-CG destination in place of the original 144-CG
 template. The out-of-range CG136 contained six directory inodes belonging
 to the empty ps5 support hierarchy. Those directories were recreated inside
-the destination; all archived PS4 inode identities and package extent
-addresses were preserved. This is direct evidence that raw capacity, total
-CG count and the original identities of these support directories are not
-required for acceptance of this installation. It is not evidence that
+the destination; archived PS4 inode identities were preserved, and the
+operator reported modulo relocation from CG134. This is evidence that raw
+capacity, total CG count, the original identities of these support directories,
+and at least the relocated package extent's original absolute address are
+not required for acceptance of this installation. It is not evidence that
 arbitrary package extent placement is accepted.
 
 The independent-lineage failure despite matching package inode records
@@ -298,9 +301,9 @@ checksum or authentication field has been identified or modified.
 The separate [on-disk research record](https://github.com/soluwalana/fuse-ufs/blob/research/lbp-restore/docs/ps5-on-disk-research.md)
 contains the detailed observations and caveats.
 
-The implemented collision-aware placement policy can move package extents
-when necessary, but native success with genuinely changed addresses is
-not yet demonstrated. Preserve original verified archives and treat new
+Modulo placement has an operator-reported native success with a genuinely
+changed address. The subsequent collision-aware CG advancement policy has
+not separately been validated on the console. Preserve original verified archives and treat new
 titles, device geometries and firmware combinations as further validation
 cases. Full regression execution on the final branch and independent
 post-restore capture of the downsized volume have not been established
