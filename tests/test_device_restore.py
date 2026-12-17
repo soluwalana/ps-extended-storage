@@ -19,6 +19,34 @@ def volume(header='a',size=1000,ncg=1):
         ncg=ncg,size_bytes=size))
 
 class DeviceRestoreTests(unittest.TestCase):
+    def test_short_verification_read_identifies_offset_and_lengths(self):
+        with patch.object(device_restore,'CHUNK',1024), \
+                patch.object(device_restore.os,'pread',side_effect=[bytes(1024),bytes(512)]), \
+                patch('sys.stderr',StringIO()):
+            with self.assertRaisesRegex(ValueError,
+                    r'Verify device at byte offset 1,024 \(0x400\), requested 1,024 bytes, received 512 bytes'):
+                device_restore.device_digest(123,2048)
+
+    def test_short_sparse_fallback_read_identifies_phase(self):
+        with TemporaryDirectory() as tmp:
+            src=Path(tmp)/'source.img'
+            dst=Path(tmp)/'target.img'
+            src.write_bytes(bytes(1024)+b'A'*1024)
+            dst.write_bytes(b'X'*2048)
+            real_pread=os.pread
+            with RawReader(src) as reader, dst.open('r+b') as target:
+                def short_read(fd,length,offset):
+                    if fd==target.fileno() and length==1024 and offset==0:
+                        return b''
+                    return real_pread(fd,length,offset)
+                with patch.object(device_restore,'SPARSE_CHUNK',1024), \
+                        patch.object(device_restore,'CHUNK',2048), \
+                        patch.object(device_restore.os,'pread',side_effect=short_read), \
+                        patch('sys.stderr',StringIO()):
+                    with self.assertRaisesRegex(ValueError,
+                            r'Sparse fallback read at byte offset 0 \(0x0\), requested 1,024 bytes, received 0 bytes'):
+                        device_restore.deploy_contents(reader,target.fileno(),sparse_after_trim=True)
+
     def test_sparse_deployment_skips_zero_chunks_and_tail(self):
         with TemporaryDirectory() as tmp:
             src=Path(tmp)/'source.img'

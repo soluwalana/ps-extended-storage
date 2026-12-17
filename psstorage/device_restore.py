@@ -121,15 +121,24 @@ def flush_device(fd):
             pass
 
 
-def device_digest(fd,size):
+def read_device_exact(fd,length,offset,phase):
+    location=f'{phase} at byte offset {offset:,} (0x{offset:x}), requested {length:,} bytes'
+    try:
+        data=os.pread(fd,length,offset)
+    except OSError as exc:
+        raise OSError(exc.errno,f'{location}: {exc.strerror}') from exc
+    require(len(data)==length,f'{location}, received {len(data):,} bytes: short device readback')
+    return data
+
+
+def device_digest(fd,size,phase='Verify device'):
     actual=hashlib.sha256()
     for off in range(0,size,CHUNK):
         length=min(CHUNK,size-off)
-        data=os.pread(fd,length,off)
-        require(len(data)==length,'short device readback')
+        data=read_device_exact(fd,length,off,phase)
         actual.update(data)
         if off%(1024**3)==0:
-            print(f'Verify device {off/1024**3:.1f}/{size/1024**3:.1f} GiB',file=sys.stderr,flush=True)
+            print(f'{phase} {off/1024**3:.1f}/{size/1024**3:.1f} GiB',file=sys.stderr,flush=True)
     return actual.digest()
 
 
@@ -165,23 +174,30 @@ def deploy_contents(src, fd, *, sparse_after_trim=False):
     if sparse_after_trim and skipped and actual!=expected.digest():
         print('Sparse readback mismatch; checking skipped zero chunks',file=sys.stderr,flush=True)
         repaired=0
+        checked=0
+        next_progress=1024**3
         for index,was_skipped in enumerate(skipped_chunks):
             if not was_skipped:
                 continue
             off=index*chunk
             length=min(chunk,size-off)
             zeros=zero[:length]
-            data=os.pread(fd,length,off)
-            require(len(data)==length,'short device readback')
+            data=read_device_exact(fd,length,off,'Sparse fallback read')
             if data!=zeros:
                 write_exact(fd,zeros,off)
                 repaired+=length
+            checked+=length
+            if checked>=next_progress:
+                print(f'Sparse fallback: checked {checked/1024**3:.1f}/{skipped/1024**3:.1f} GiB, repaired {repaired:,} bytes',
+                      file=sys.stderr,flush=True)
+                next_progress+=1024**3
         if repaired:
             print(f'Sparse fallback: wrote {repaired:,} nonzero discarded bytes; verifying again',
                   file=sys.stderr,flush=True)
             flush_device(fd)
-            actual=device_digest(fd,size)
-    require(actual==expected.digest(),'device readback digest mismatch')
+            actual=device_digest(fd,size,'Verify device after fallback')
+    require(actual==expected.digest(),
+            f'device readback digest mismatch: expected {expected.hexdigest()}, received {actual.hex()}')
     return expected.hexdigest()
 
 
