@@ -80,10 +80,20 @@ psstorage restore --source /path/to/backups --output "$DEVICE" --force --sparse-
 
 The flag assumes you have already discarded the offline whole disk. It does
 not issue a discard, bypass confirmation, or affect in-place restores.
-Full-device SHA-256 readback remains mandatory, including every skipped byte.
+Sparse deployment uses SEEK_DATA/SEEK_HOLE to skip reading source holes
+when supported by the host filesystem. Full-device SHA-256 readback is
+the default, including every skipped byte.
 If skipped regions read back nonzero, the affected chunks are explicitly
 zeroed and the entire device is verified again. Any remaining verification
 failure retains the staging image. Dense deployment remains the default.
+
+For a trusted discarded destination, add `--verify-data-only` to
+`--sparse-after-trim` to read back only the nonzero chunks actually written.
+This avoids hashing source holes and reading the full target. Skipped
+bytes are neither verified nor repaired; a drive returning nonzero data
+after discard can therefore retain stale data there. The resulting
+`written_data_sha256` fingerprints the verified chunk offsets and content,
+not the whole image. Omit this flag for byte-for-byte verification.
 
 If deployment fails after staging has completed, reuse the retained
 `restore.img` rather than rebuilding the volume:
@@ -98,8 +108,8 @@ command restarts the deployment phase, retains the source image, and requires
 an offline whole disk of exactly the same size. It verifies raw bytes, not
 filesystem completeness: use only a completed image (for example, a restore
 that reached the Deploy or Verify device phase). It does not resume from
-a partial byte offset. Existing confirmation and full-device readback
-checks apply.
+a partial byte offset. Existing confirmation and the selected readback
+verification mode apply.
 
 ## Read-only and read/write mounting
 

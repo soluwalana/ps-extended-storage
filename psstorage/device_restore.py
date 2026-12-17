@@ -6,6 +6,7 @@ fully restored, verified host image before opening the target for writing.
 Smaller-device replacement uses a verified staging-image shrink.
 """
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
@@ -142,34 +143,111 @@ def device_digest(fd,size,phase='Verify device'):
     return actual.digest()
 
 
-def deploy_contents(src, fd, *, sparse_after_trim=False):
-    """Copy logical image bytes and verify the entire destination.
+def sparse_chunk_offsets(src,chunk):
+    """Yield aligned chunks intersecting data extents, or scan if unsupported."""
+    offset=0
+    unsupported=(errno.EINVAL,errno.ENOTSUP,errno.ENOSYS)
+    if hasattr(os,'SEEK_DATA') and hasattr(os,'SEEK_HOLE'):
+        while offset<src.size:
+            try:
+                data=os.lseek(src.fd,offset,os.SEEK_DATA)
+            except OSError as exc:
+                if exc.errno==errno.ENXIO:
+                    return
+                if exc.errno in unsupported:
+                    break
+                raise
+            require(offset<=data<src.size,'invalid SEEK_DATA offset')
+            try:
+                hole=os.lseek(src.fd,data,os.SEEK_HOLE)
+            except OSError as exc:
+                if exc.errno in unsupported:
+                    break
+                raise
+            require(data<hole<=src.size,'invalid SEEK_HOLE offset')
+            first=(data//chunk)*chunk
+            end=min(src.size,((hole+chunk-1)//chunk)*chunk)
+            yield from range(first,end,chunk)
+            offset=end
+    yield from range(offset,src.size,chunk)
+
+
+def hash_zero_gap(digest,zero,length):
+    while length:
+        count=min(length,len(zero))
+        digest.update(zero[:count])
+        length-=count
+
+
+def deploy_contents(src, fd, *, sparse_after_trim=False, verify_data_only=False):
+    """Copy logical image bytes and verify the destination.
 
     Sparse mode assumes the caller has already discarded the target.
     It never issues discard itself or assumes skipped bytes passed verification.
     If discarded regions do not read as zero, write only the affected skipped
-    chunks and verify the entire device again.
+    chunks and verify the entire device again (unless data-only verification
+    was explicitly selected).
     """
+    require(not verify_data_only or sparse_after_trim,'--verify-data-only requires --sparse-after-trim')
     size=src.size
     chunk=SPARSE_CHUNK if sparse_after_trim else CHUNK
     zero=bytes(chunk) if sparse_after_trim else None
-    skipped_chunks=bytearray((size+chunk-1)//chunk) if sparse_after_trim else None
+    skipped_chunks=(bytearray(b'\x01')*((size+chunk-1)//chunk)
+                    if sparse_after_trim and not verify_data_only else None)
     expected=hashlib.sha256()
-    skipped=0
-    for off in range(0,size,chunk):
+    written_chunks=[] if verify_data_only else None
+    if verify_data_only:
+        print('WARNING: data-only verification does not read or repair skipped zero regions.',
+              file=sys.stderr,flush=True)
+        expected.update(b'psstorage-deploy-data-v1\0'+struct.pack('<QQ',size,chunk))
+    written=0
+    source_read=0
+    hashed=0
+    next_progress=0
+    offsets=sparse_chunk_offsets(src,chunk) if sparse_after_trim else range(0,size,chunk)
+    for off in offsets:
         data=src.read_at(off,min(chunk,size-off))
-        expected.update(data)
-        if sparse_after_trim and data==zero[:len(data)]:
-            skipped+=len(data)
-            skipped_chunks[off//chunk]=1
-        else:
+        source_read+=len(data)
+        if not verify_data_only:
+            if off>hashed:
+                hash_zero_gap(expected,zero,off-hashed)
+            expected.update(data)
+            hashed=off+len(data)
+        if not sparse_after_trim or data!=zero[:len(data)]:
             write_exact(fd,data,off)
-        if off%(1024**3)==0:
+            written+=len(data)
+            if skipped_chunks is not None:
+                skipped_chunks[off//chunk]=0
+            if verify_data_only:
+                digest=hashlib.sha256(data).digest()
+                written_chunks.append((off,len(data),digest))
+                expected.update(struct.pack('<QQ',off,len(data))+digest)
+        if off>=next_progress:
             print(f'Deploy {off/1024**3:.1f}/{size/1024**3:.1f} GiB',file=sys.stderr,flush=True)
+            next_progress=(off//1024**3+1)*1024**3
+    if not verify_data_only and hashed<size:
+        hash_zero_gap(expected,zero,size-hashed)
+    skipped=size-written
     if sparse_after_trim:
-        print(f'Sparse deploy: wrote {size-skipped:,} bytes; skipped {skipped:,} zero bytes',
+        print(f'Sparse deploy: wrote {written:,} bytes; skipped {skipped:,} zero bytes; read {source_read:,} source bytes',
               file=sys.stderr,flush=True)
     flush_device(fd)
+    if verify_data_only:
+        require(written_chunks,'no nonzero chunks to verify')
+        checked=0
+        next_progress=0
+        for off,length,digest in written_chunks:
+            data=read_device_exact(fd,length,off,'Verify written data')
+            require(hashlib.sha256(data).digest()==digest,
+                    f'written data digest mismatch at byte offset {off:,} (0x{off:x})')
+            checked+=length
+            if checked>=next_progress:
+                print(f'Verify written data {checked/1024**3:.1f}/{written/1024**3:.1f} GiB',
+                      file=sys.stderr,flush=True)
+                next_progress=(checked//1024**3+1)*1024**3
+        print(f'Verified {checked:,} written bytes; {skipped:,} skipped bytes unverified',
+              file=sys.stderr,flush=True)
+        return expected.hexdigest()
     actual=device_digest(fd,size)
     if sparse_after_trim and skipped and actual!=expected.digest():
         print('Sparse readback mismatch; checking skipped zero chunks',file=sys.stderr,flush=True)
@@ -219,8 +297,8 @@ def confirm_replacement(requested, binding, assume_yes=False):
             'replacement cancelled; destination has not been written')
 
 
-def deploy(image, requested, binding, *, assume_yes=False, sparse_after_trim=False):
-    """Destructive only after staging succeeded. Read back every byte."""
+def deploy(image, requested, binding, *, assume_yes=False, sparse_after_trim=False, verify_data_only=False):
+    """Destructive only after staging succeeded; verify the selected scope."""
     path,dev,size,seq,head=binding
     require(target_snapshot(requested)==binding,'target changed before replacement')
     check_offline(path)
@@ -241,7 +319,7 @@ def deploy(image, requested, binding, *, assume_yes=False, sparse_after_trim=Fal
                     actual_size==size and diskseq(dev)==seq and
                     hashlib.sha256(os.pread(fd,0x10000,0)).hexdigest()==head and
                     os.stat(requested).st_rdev==dev,'target changed before destructive write')
-            digest=deploy_contents(src,fd,sparse_after_trim=sparse_after_trim)
+            digest=deploy_contents(src,fd,sparse_after_trim=sparse_after_trim,verify_data_only=verify_data_only)
             require(vt.snapshot_stat(src.fd)==source_snapshot,'source image changed during deployment')
             return digest
         finally:
@@ -252,6 +330,7 @@ def deploy_image(args):
     """Redeploy a completed, offline image without reconstructing its contents."""
     require(args.force or args.dry_run,'--force is required to deploy an image to a block device')
     require(not args.yes or args.force,'--yes requires --force')
+    require(not args.verify_data_only or args.sparse_after_trim,'--verify-data-only requires --sparse-after-trim')
     image=Path(args.source).absolute()
     manager.check_state_dir()
     vt.offline(image)
@@ -263,12 +342,14 @@ def deploy_image(args):
         with RawReader(image) as src:
             require(src.size==binding[2],'staged image capacity differs from target')
         report=dict(source=str(image),target=binding[0],bytes=binding[2],
-                    sparse_after_trim=args.sparse_after_trim)
+                    sparse_after_trim=args.sparse_after_trim,
+                    verification='written-data-only' if args.verify_data_only else 'full-device')
         if args.dry_run:
             return dict(report,status='dry-run')
         digest=deploy(image,args.output,binding,assume_yes=args.yes,
-                      sparse_after_trim=args.sparse_after_trim)
-        return dict(report,status='deployed-image',image_sha256=digest)
+                      sparse_after_trim=args.sparse_after_trim,verify_data_only=args.verify_data_only)
+        report['written_data_sha256' if args.verify_data_only else 'image_sha256']=digest
+        return dict(report,status='deployed-image')
 
 
 def restore_device(args):
@@ -291,6 +372,8 @@ def restore_device(args):
     assume_yes=getattr(args,'yes',False)
     require(not assume_yes or args.force,'--yes requires --force')
     sparse_after_trim=getattr(args,'sparse_after_trim',False)
+    verify_data_only=getattr(args,'verify_data_only',False)
+    require(not verify_data_only or sparse_after_trim,'--verify-data-only requires --sparse-after-trim')
     require(not sparse_after_trim or args.force,'--sparse-after-trim requires --force')
     modulo=getattr(args,'experiment_modulo_placement',False)
     require(not modulo or ps4,'--experiment-modulo-placement requires a PS4 archive')
@@ -350,6 +433,7 @@ def restore_device(args):
                     titles=[m['title_id'] for _,m in selected])
         if action=='replace':
             report['sparse_after_trim']=sparse_after_trim
+            report['verification']='written-data-only' if verify_data_only else 'full-device'
         support_relocation=None
         if action=='replace' and initial[2]<expected['geometry']['size_bytes']:
             newg,frags=target_geometry(expected['geometry'],initial[2])
@@ -398,7 +482,7 @@ def restore_device(args):
                                               target_size=initial[2],experiment_modulo=modulo,
                                               support_relocation=support_relocation)
                     digest=deploy(image,requested,initial,assume_yes=assume_yes,
-                                  sparse_after_trim=sparse_after_trim)
+                                  sparse_after_trim=sparse_after_trim,verify_data_only=verify_data_only)
                     with RawReader(target) as reader:
                         final=vt.describe(reader,master,empty=False)
                     require(final==restored['volume'],'deployed volume metadata differs from staged image')
@@ -408,8 +492,9 @@ def restore_device(args):
                         report['support_relocation']=restored['support_relocation']
                     image.unlink()
                     stage.rmdir()
+                    report['written_data_sha256' if verify_data_only else 'image_sha256']=digest
                     return dict(report,status='restored-device',volume=final,
-                                image_sha256=digest,restores=restored['restores'],
+                                restores=restored['restores'],
                                 native_validation='required')
                 except BaseException:
                     print('Replacement incomplete; staging directory retained at '+str(stage),

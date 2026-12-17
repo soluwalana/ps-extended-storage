@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from contextlib import nullcontext
 import argparse
 import base64
+import errno
 import hashlib
 import os
 import struct
@@ -48,18 +49,77 @@ class DeviceRestoreTests(unittest.TestCase):
                 self.assertIn('"status": "dry-run"',out.getvalue())
                 deploy.assert_not_called()
                 management(argv+['--force','--yes','--sparse-after-trim'])
-                deploy.assert_called_once_with(image,target,binding,assume_yes=True,sparse_after_trim=True)
+                deploy.assert_called_once_with(image,target,binding,assume_yes=True,sparse_after_trim=True,
+                                               verify_data_only=False)
                 offline.assert_called_with(image)
                 lock.assert_called_with(device_restore.manager.STATE/'.device-restore-123.lock')
                 check.assert_called_with('/dev/sdc')
                 self.assertIn('"image_sha256": "verified"',out.getvalue())
+                management(argv+['--force','--sparse-after-trim','--verify-data-only'])
+                self.assertTrue(deploy.call_args.kwargs['verify_data_only'])
+                self.assertIn('"written_data_sha256": "verified"',out.getvalue())
                 image.write_bytes(bytes(1024))
                 with patch('sys.stderr',StringIO()) as err:
                     with self.assertRaises(SystemExit):
                         management(argv+['--force'])
                     self.assertIn('staged image capacity differs from target',err.getvalue())
-                self.assertEqual(deploy.call_count,1)
+                self.assertEqual(deploy.call_count,2)
             self.assertTrue(image.exists())
+
+    def test_sparse_extent_walk_avoids_source_holes(self):
+        with TemporaryDirectory() as tmp:
+            src=Path(tmp)/'source.img'
+            dst=Path(tmp)/'target.img'
+            chunk=1024**2
+            size=8*chunk
+            with src.open('wb') as f:
+                f.truncate(size)
+                f.seek(2*chunk)
+                f.write(b'A'*4096)
+                f.seek(6*chunk+4096)
+                f.write(b'B'*4096)
+            with dst.open('wb') as f:
+                f.truncate(size)
+            expected=src.read_bytes()
+            with RawReader(src) as reader, dst.open('r+b') as target:
+                # Some filesystems legally report the entire file as data.
+                if list(device_restore.sparse_chunk_offsets(reader,chunk))!=[2*chunk,6*chunk]:
+                    self.skipTest('host filesystem does not expose these sparse extents')
+                with patch.object(reader,'read_at',wraps=reader.read_at) as reads, \
+                        patch.object(device_restore,'read_device_exact',wraps=device_restore.read_device_exact) as verify, \
+                        patch('sys.stderr',StringIO()):
+                    digest=device_restore.deploy_contents(reader,target.fileno(),sparse_after_trim=True)
+                    self.assertEqual([c.args[0] for c in reads.call_args_list],[2*chunk,6*chunk])
+                    self.assertEqual(digest,hashlib.sha256(expected).hexdigest())
+                    reads.reset_mock()
+                    verify.reset_mock()
+                    os.pwrite(target.fileno(),b'STALE',0)
+                    digest=device_restore.deploy_contents(reader,target.fileno(),sparse_after_trim=True,
+                                                          verify_data_only=True)
+                    self.assertEqual([c.args[0] for c in reads.call_args_list],[2*chunk,6*chunk])
+                    self.assertEqual([c.args[2] for c in verify.call_args_list],[2*chunk,6*chunk])
+                    self.assertEqual(os.pread(target.fileno(),5,0),b'STALE')
+                    self.assertNotEqual(digest,hashlib.sha256(expected).hexdigest())
+
+    def test_sparse_extent_walk_falls_back_when_unsupported(self):
+        with TemporaryDirectory() as tmp:
+            src=Path(tmp)/'source.img'
+            src.write_bytes(bytes(2500))
+            with RawReader(src) as reader, patch.object(os,'lseek',side_effect=OSError(errno.EINVAL,'unsupported')):
+                self.assertEqual(list(device_restore.sparse_chunk_offsets(reader,1024)),[0,1024,2048])
+
+    def test_data_only_rejects_corrupt_written_chunk(self):
+        with TemporaryDirectory() as tmp:
+            src=Path(tmp)/'source.img'
+            dst=Path(tmp)/'target.img'
+            src.write_bytes(b'A'*1024+bytes(1024))
+            dst.write_bytes(bytes(2048))
+            with RawReader(src) as reader, dst.open('r+b') as target, \
+                    patch.object(device_restore,'SPARSE_CHUNK',1024), \
+                    patch.object(device_restore,'write_exact',side_effect=lambda fd,data,off: os.pwrite(fd,b'X'*len(data),off)), \
+                    patch('sys.stderr',StringIO()):
+                with self.assertRaisesRegex(ValueError,'written data digest mismatch at byte offset 0'):
+                    device_restore.deploy_contents(reader,target.fileno(),sparse_after_trim=True,verify_data_only=True)
 
     def test_short_verification_read_identifies_offset_and_lengths(self):
         with patch.object(device_restore,'CHUNK',1024), \

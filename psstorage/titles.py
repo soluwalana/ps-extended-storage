@@ -1507,6 +1507,8 @@ def command(args):
             return restore_device(args)
         require(not getattr(args,'sparse_after_trim',False),
                 '--sparse-after-trim requires a block-device output')
+        require(not getattr(args,'verify_data_only',False),
+                '--verify-data-only requires a block-device output')
         require(not any(getattr(args,k,None) for k in ('force','yes','work_dir','fuse_bin','experiment_modulo_placement')),
                 '--force, --yes, --work-dir, --fuse-bin and --experiment-modulo-placement require a block-device output')
         from . import mount as manager

@@ -61,7 +61,9 @@ def management(argv):
     a.add_argument('--yes', action='store_true', help='skip interactive confirmation; requires --force')
     a.add_argument('--dry-run', action='store_true', help='check source and destination without writing')
     a.add_argument('--sparse-after-trim', action='store_true',
-                   help='skip all-zero chunks on an already discarded target; verifies all bytes')
+                   help='skip holes and all-zero chunks on an already discarded target')
+    a.add_argument('--verify-data-only', action='store_true',
+                   help='verify only written chunks; requires --sparse-after-trim; skipped bytes are unverified')
     for op in ('list', 'backup', 'verify', 'restore'):
         a = sub.add_parser(op, help=op + ' title archives')
         a.add_argument('--source', required=True)
@@ -84,7 +86,9 @@ def management(argv):
             a.add_argument('--yes', action='store_true',
                            help='BLOCK DEVICE ONLY: skip final interactive replacement confirmation; requires --force')
             a.add_argument('--sparse-after-trim', action='store_true',
-                           help='BLOCK DEVICE REPLACEMENT ONLY: skip zero image chunks on an already discarded target; requires --force; verifies all bytes')
+                           help='BLOCK DEVICE REPLACEMENT ONLY: skip holes and zero chunks on an already discarded target; requires --force')
+            a.add_argument('--verify-data-only', action='store_true',
+                           help='verify only written chunks; requires --sparse-after-trim; skipped bytes are unverified')
             a.add_argument('--experiment-modulo-placement', action='store_true',
                            help=argparse.SUPPRESS)
             a.add_argument('--work-dir', help='host staging directory for forced block-device replacement')

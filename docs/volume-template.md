@@ -197,7 +197,7 @@ operator must select the correct physical disk. A write interrupted after
 deployment begins can leave the target unusable.
 
 For an already discarded offline whole disk, use
-`--force --sparse-after-trim` to omit all-zero 1 MiB chunks from deployment.
+`--force --sparse-after-trim` to omit holes and all-zero 1 MiB chunks from deployment.
 This does not invoke TRIM or change the confirmation, staging, or exclusive
 device checks. The raw image SHA-256 still covers every logical byte, and
 the entire target is read back. If discarded regions return nonzero data,
@@ -206,6 +206,12 @@ target is flushed and verified again. A remaining mismatch fails the
 restore and retains the staging image. The flag is not accepted for a
 compatible in-place restore or a managed mount. Dense deployment is the
 default; no discard capability is needed for it.
+
+Sparse deployment uses SEEK_DATA/SEEK_HOLE on the staging image when
+supported. With `--verify-data-only`, only written chunks are hashed and
+read back; unchecked holes may retain stale data. The full-device digest
+and zero repair are omitted, and the reported written_data_sha256 is
+a fingerprint of the written chunks rather than the entire image.
 
 Forced replacement supports smaller raw capacities. Growth is not implemented.
 The verified staging image is shrunk before title restoration; eligible empty
