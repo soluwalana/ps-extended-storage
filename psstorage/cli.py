@@ -75,6 +75,8 @@ def management(argv):
                            help='BLOCK DEVICE ONLY: replace an incompatible drive with the original verified PS4 template; destroys existing contents')
             a.add_argument('--yes', action='store_true',
                            help='BLOCK DEVICE ONLY: skip final interactive replacement confirmation; requires --force')
+            a.add_argument('--sparse-after-trim', action='store_true',
+                           help='BLOCK DEVICE REPLACEMENT ONLY: skip zero image chunks on an already discarded target; requires --force; verifies all bytes')
             a.add_argument('--experiment-modulo-placement', action='store_true',
                            help=argparse.SUPPRESS)
             a.add_argument('--work-dir', help='host staging directory for forced block-device replacement')

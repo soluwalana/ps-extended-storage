@@ -22,6 +22,7 @@ from .bgft import require
 from .extended import read_master, derive, read_aligned
 
 CHUNK = 16*1024*1024
+SPARSE_CHUNK = 1024*1024
 GETSIZE = 0x80081272
 
 
@@ -111,6 +112,79 @@ def write_exact(fd,data,offset):
         data=data[n:]
 
 
+def flush_device(fd):
+    os.fsync(fd)
+    if hasattr(os,'posix_fadvise'):
+        try:
+            os.posix_fadvise(fd,0,0,os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+
+
+def device_digest(fd,size):
+    actual=hashlib.sha256()
+    for off in range(0,size,CHUNK):
+        length=min(CHUNK,size-off)
+        data=os.pread(fd,length,off)
+        require(len(data)==length,'short device readback')
+        actual.update(data)
+        if off%(1024**3)==0:
+            print(f'Verify device {off/1024**3:.1f}/{size/1024**3:.1f} GiB',file=sys.stderr,flush=True)
+    return actual.digest()
+
+
+def deploy_contents(src, fd, *, sparse_after_trim=False):
+    """Copy logical image bytes and verify the entire destination.
+
+    Sparse mode assumes the caller has already discarded the target.
+    It never issues discard itself or assumes skipped bytes passed verification.
+    If discarded regions do not read as zero, write only the affected skipped
+    chunks and verify the entire device again.
+    """
+    size=src.size
+    chunk=SPARSE_CHUNK if sparse_after_trim else CHUNK
+    zero=bytes(chunk) if sparse_after_trim else None
+    skipped_chunks=bytearray((size+chunk-1)//chunk) if sparse_after_trim else None
+    expected=hashlib.sha256()
+    skipped=0
+    for off in range(0,size,chunk):
+        data=src.read_at(off,min(chunk,size-off))
+        expected.update(data)
+        if sparse_after_trim and data==zero[:len(data)]:
+            skipped+=len(data)
+            skipped_chunks[off//chunk]=1
+        else:
+            write_exact(fd,data,off)
+        if off%(1024**3)==0:
+            print(f'Deploy {off/1024**3:.1f}/{size/1024**3:.1f} GiB',file=sys.stderr,flush=True)
+    if sparse_after_trim:
+        print(f'Sparse deploy: wrote {size-skipped:,} bytes; skipped {skipped:,} zero bytes',
+              file=sys.stderr,flush=True)
+    flush_device(fd)
+    actual=device_digest(fd,size)
+    if sparse_after_trim and skipped and actual!=expected.digest():
+        print('Sparse readback mismatch; checking skipped zero chunks',file=sys.stderr,flush=True)
+        repaired=0
+        for index,was_skipped in enumerate(skipped_chunks):
+            if not was_skipped:
+                continue
+            off=index*chunk
+            length=min(chunk,size-off)
+            zeros=zero[:length]
+            data=os.pread(fd,length,off)
+            require(len(data)==length,'short device readback')
+            if data!=zeros:
+                write_exact(fd,zeros,off)
+                repaired+=length
+        if repaired:
+            print(f'Sparse fallback: wrote {repaired:,} nonzero discarded bytes; verifying again',
+                  file=sys.stderr,flush=True)
+            flush_device(fd)
+            actual=device_digest(fd,size)
+    require(actual==expected.digest(),'device readback digest mismatch')
+    return expected.hexdigest()
+
+
 def confirm_replacement(requested, binding, assume_yes=False):
     """Require an explicit affirmative response before destructive deployment."""
     path,_,size,_,_=binding
@@ -129,7 +203,7 @@ def confirm_replacement(requested, binding, assume_yes=False):
             'replacement cancelled; destination has not been written')
 
 
-def deploy(image, requested, binding, *, assume_yes=False):
+def deploy(image, requested, binding, *, assume_yes=False, sparse_after_trim=False):
     """Destructive only after staging succeeded. Read back every byte."""
     path,dev,size,seq,head=binding
     require(target_snapshot(requested)==binding,'target changed before replacement')
@@ -149,29 +223,7 @@ def deploy(image, requested, binding, *, assume_yes=False):
                     actual_size==size and diskseq(dev)==seq and
                     hashlib.sha256(os.pread(fd,0x10000,0)).hexdigest()==head and
                     os.stat(requested).st_rdev==dev,'target changed before destructive write')
-            expected=hashlib.sha256()
-            for off in range(0,size,CHUNK):
-                data=src.read_at(off,min(CHUNK,size-off))
-                expected.update(data)
-                write_exact(fd,data,off)
-                if off%(1024**3)==0:
-                    print(f'Deploy {off/1024**3:.1f}/{size/1024**3:.1f} GiB',file=sys.stderr,flush=True)
-            os.fsync(fd)
-            if hasattr(os,'posix_fadvise'):
-                try:
-                    os.posix_fadvise(fd,0,0,os.POSIX_FADV_DONTNEED)
-                except OSError:
-                    pass
-            actual=hashlib.sha256()
-            for off in range(0,size,CHUNK):
-                length=min(CHUNK,size-off)
-                data=os.pread(fd,length,off)
-                require(len(data)==length,'short device readback')
-                actual.update(data)
-                if off%(1024**3)==0:
-                    print(f'Verify device {off/1024**3:.1f}/{size/1024**3:.1f} GiB',file=sys.stderr,flush=True)
-            require(actual.digest()==expected.digest(),'device readback digest mismatch')
-            return expected.hexdigest()
+            return deploy_contents(src,fd,sparse_after_trim=sparse_after_trim)
         finally:
             os.close(fd)
 
@@ -195,6 +247,8 @@ def restore_device(args):
     require(not args.force or ps4,'--force requires a PS4 archive with a volume template')
     assume_yes=getattr(args,'yes',False)
     require(not assume_yes or args.force,'--yes requires --force')
+    sparse_after_trim=getattr(args,'sparse_after_trim',False)
+    require(not sparse_after_trim or args.force,'--sparse-after-trim requires --force')
     modulo=getattr(args,'experiment_modulo_placement',False)
     require(not modulo or ps4,'--experiment-modulo-placement requires a PS4 archive')
     expected=None
@@ -246,9 +300,13 @@ def restore_device(args):
                                                          modulo,free_maps=free_maps)
                 check_bounds(archive,in_place_plan,actual['geometry'],size_frags)
         action=decide(actual,expected,initial[2],args.force)
+        require(not sparse_after_trim or action=='replace',
+                '--sparse-after-trim requires an incompatible target being replaced, not an in-place restore')
         report=dict(target=target,bytes=initial[2],action=action,actual=actual,
                     invalid_format=invalid,expected_header_sha256=expected['header_sha256'] if expected else None,
                     titles=[m['title_id'] for _,m in selected])
+        if action=='replace':
+            report['sparse_after_trim']=sparse_after_trim
         support_relocation=None
         if action=='replace' and initial[2]<expected['geometry']['size_bytes']:
             newg,frags=target_geometry(expected['geometry'],initial[2])
@@ -296,7 +354,8 @@ def restore_device(args):
                                               placement,ps5,args.fuse_bin,master,
                                               target_size=initial[2],experiment_modulo=modulo,
                                               support_relocation=support_relocation)
-                    digest=deploy(image,requested,initial,assume_yes=assume_yes)
+                    digest=deploy(image,requested,initial,assume_yes=assume_yes,
+                                  sparse_after_trim=sparse_after_trim)
                     with RawReader(target) as reader:
                         final=vt.describe(reader,master,empty=False)
                     require(final==restored['volume'],'deployed volume metadata differs from staged image')

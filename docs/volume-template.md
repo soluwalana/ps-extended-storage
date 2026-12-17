@@ -190,11 +190,22 @@ bypass allocation conflicts. The tool first builds a complete restored image
 on host storage and verifies it using the normal image workflow. Only then
 does it ask for final affirmative confirmation (unless --yes was explicitly
 supplied with --force), revalidate device identity/capacity, open the target
-exclusively, write the entire image including zero regions, flush, and read
+exclusively, write the entire image including zero regions by default, flush, and read
 back its SHA-256. A failed stage is retained for
 diagnosis. The device must be a whole disk without dependent devices; the
 operator must select the correct physical disk. A write interrupted after
 deployment begins can leave the target unusable.
+
+For an already discarded offline whole disk, use
+`--force --sparse-after-trim` to omit all-zero 1 MiB chunks from deployment.
+This does not invoke TRIM or change the confirmation, staging, or exclusive
+device checks. The raw image SHA-256 still covers every logical byte, and
+the entire target is read back. If discarded regions return nonzero data,
+only the affected skipped chunks are explicitly zeroed, then the entire
+target is flushed and verified again. A remaining mismatch fails the
+restore and retains the staging image. The flag is not accepted for a
+compatible in-place restore or a managed mount. Dense deployment is the
+default; no discard capability is needed for it.
 
 Forced replacement supports smaller raw capacities. Growth is not implemented.
 The verified staging image is shrunk before title restoration; eligible empty

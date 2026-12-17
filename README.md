@@ -71,6 +71,20 @@ use the portable file-level restore path. Direct restore supports one PS4
 title per operation, optionally with PS5 titles. Growth is not implemented.
 See [volume-template documentation](docs/volume-template.md) for details.
 
+For forced replacement of an already TRIMmed/discarded destination, add
+`--sparse-after-trim` to skip writing all-zero 1 MiB chunks of the staged image:
+
+```sh
+psstorage restore --source /path/to/backups --output "$DEVICE" --force --sparse-after-trim CUSA00473
+```
+
+The flag assumes you have already discarded the offline whole disk. It does
+not issue a discard, bypass confirmation, or affect in-place restores.
+Full-device SHA-256 readback remains mandatory, including every skipped byte.
+If skipped regions read back nonzero, the affected chunks are explicitly
+zeroed and the entire device is verified again. Any remaining verification
+failure retains the staging image. Dense deployment remains the default.
+
 ## Read-only and read/write mounting
 
 Read-only (`--ro` or `--read-only`) is the default. The `--rw` (alias `--read-write`) flag enables writes through the loop, dm-crypt and FUSE layers. Use the SonyUFS-capable driver and keep a verified backup before modifying an original drive. It accepts writable image files and offline Linux block devices (physical writes require `--profile ps5`). It rejects images with no write permission bits or existing loop attachments, and block devices that are read-only, mounted or have dependent devices. Physical restore journals live in root-only `/var/lib/psstorage`; image journals remain beside the image. Keep a verified backup before writing a real drive. Do not attach or modify an image concurrently with a writable mount.
