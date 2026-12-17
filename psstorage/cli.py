@@ -54,6 +54,14 @@ def management(argv):
     a.add_argument('--apply', action='store_true', help='write changes to disposable image')
     a.add_argument('--destination-verified', action='store_true', help='confirm destination was independently verified and flushed')
     a.add_argument('--evidence-dir', help='new host directory for original PDB evidence')
+    a = sub.add_parser('deploy-image', help='redeploy a completed raw image to an offline whole disk')
+    a.add_argument('--source', required=True, help='completed offline raw image')
+    a.add_argument('--output', required=True, help='offline whole block device of matching capacity')
+    a.add_argument('--force', action='store_true', help='authorize complete replacement of target contents')
+    a.add_argument('--yes', action='store_true', help='skip interactive confirmation; requires --force')
+    a.add_argument('--dry-run', action='store_true', help='check source and destination without writing')
+    a.add_argument('--sparse-after-trim', action='store_true',
+                   help='skip all-zero chunks on an already discarded target; verifies all bytes')
     for op in ('list', 'backup', 'verify', 'restore'):
         a = sub.add_parser(op, help=op + ' title archives')
         a.add_argument('--source', required=True)
@@ -129,6 +137,9 @@ def management(argv):
         elif args.command in ('list', 'backup', 'verify', 'restore'):
             from .titles import command
             result = command(args)
+        elif args.command == 'deploy-image':
+            from .device_restore import deploy_image
+            result = deploy_image(args)
         elif args.command == 'bgft-cleanup':
             from .bgft import managed_cleanup
             result = managed_cleanup(args.source, args.titles, apply=args.apply,
@@ -147,7 +158,7 @@ def management(argv):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'open', 'unlock', 'close', 'lock', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore', 'template'):
+    if len(sys.argv) > 1 and sys.argv[1] in ('info', 'mount', 'status', 'umount', 'unmount', 'open', 'unlock', 'close', 'lock', 'bgft-cleanup', 'list', 'backup', 'verify', 'restore', 'template', 'deploy-image'):
         from .privilege import elevate_if_needed
         try:
             elevate_if_needed(sys.argv[1:])
@@ -155,7 +166,7 @@ def main():
             sys.exit(f'error: {e}')
         return management(sys.argv[1:])
     if len(sys.argv) == 1 or sys.argv[1] in ('-h', '--help'):
-        print('Management: psstorage {info,mount,status,umount,open,close,bgft-cleanup,list,backup,verify,restore,template} --help')
+        print('Management: psstorage {info,mount,status,umount,open,close,bgft-cleanup,list,backup,verify,restore,template,deploy-image} --help')
         print('Diagnostics: psstorage SOURCE {probe,sample} --help')
         if len(sys.argv) == 1:
             return

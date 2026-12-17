@@ -6,6 +6,7 @@ from unittest.mock import patch
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from contextlib import nullcontext
 import argparse
 import base64
 import hashlib
@@ -19,6 +20,47 @@ def volume(header='a',size=1000,ncg=1):
         ncg=ncg,size_bytes=size))
 
 class DeviceRestoreTests(unittest.TestCase):
+    def test_deploy_image_cli_requires_force_or_dry_run(self):
+        from psstorage.cli import management
+        argv=['deploy-image','--source','/image','--output','/dev/test']
+        with patch('sys.stderr',StringIO()) as err:
+            with self.assertRaises(SystemExit) as exc:
+                management(argv)
+            self.assertEqual(exc.exception.code,1)
+            self.assertIn('--force is required',err.getvalue())
+
+    def test_deploy_image_reuses_image_and_guarded_deployer(self):
+        from psstorage.cli import management
+        with TemporaryDirectory() as tmp:
+            image=Path(tmp)/'restore.img'
+            image.write_bytes(bytes(2048))
+            target='/dev/disk/by-id/test'
+            binding=('/dev/sdc',123,2048,'1','hash')
+            argv=['deploy-image','--source',str(image),'--output',target]
+            with patch.object(device_restore.manager,'check_state_dir'), \
+                    patch.object(device_restore.vt,'offline') as offline, \
+                    patch.object(device_restore,'target_snapshot',return_value=binding), \
+                    patch.object(device_restore.manager,'file_lock',return_value=nullcontext()) as lock, \
+                    patch.object(device_restore,'check_offline') as check, \
+                    patch.object(device_restore,'deploy',return_value='verified') as deploy, \
+                    patch('sys.stdout',StringIO()) as out:
+                management(argv+['--dry-run'])
+                self.assertIn('"status": "dry-run"',out.getvalue())
+                deploy.assert_not_called()
+                management(argv+['--force','--yes','--sparse-after-trim'])
+                deploy.assert_called_once_with(image,target,binding,assume_yes=True,sparse_after_trim=True)
+                offline.assert_called_with(image)
+                lock.assert_called_with(device_restore.manager.STATE/'.device-restore-123.lock')
+                check.assert_called_with('/dev/sdc')
+                self.assertIn('"image_sha256": "verified"',out.getvalue())
+                image.write_bytes(bytes(1024))
+                with patch('sys.stderr',StringIO()) as err:
+                    with self.assertRaises(SystemExit):
+                        management(argv+['--force'])
+                    self.assertIn('staged image capacity differs from target',err.getvalue())
+                self.assertEqual(deploy.call_count,1)
+            self.assertTrue(image.exists())
+
     def test_short_verification_read_identifies_offset_and_lengths(self):
         with patch.object(device_restore,'CHUNK',1024), \
                 patch.object(device_restore.os,'pread',side_effect=[bytes(1024),bytes(512)]), \

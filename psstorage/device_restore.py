@@ -225,10 +225,12 @@ def deploy(image, requested, binding, *, assume_yes=False, sparse_after_trim=Fal
     require(target_snapshot(requested)==binding,'target changed before replacement')
     check_offline(path)
     with RawReader(image) as src:
+        source_snapshot=vt.snapshot_stat(src.fd)
         require(src.size==size,'staged image capacity differs from target')
         confirm_replacement(requested,binding,assume_yes)
         # Revalidate after the potentially long interactive pause.
         require(target_snapshot(requested)==binding,'target changed during confirmation')
+        require(vt.snapshot_stat(src.fd)==source_snapshot,'source image changed during confirmation')
         check_offline(path)
         # Linux O_EXCL on a block device refuses a claimed/mounted device.
         fd=os.open(path,os.O_RDWR|os.O_EXCL|os.O_CLOEXEC)
@@ -239,9 +241,34 @@ def deploy(image, requested, binding, *, assume_yes=False, sparse_after_trim=Fal
                     actual_size==size and diskseq(dev)==seq and
                     hashlib.sha256(os.pread(fd,0x10000,0)).hexdigest()==head and
                     os.stat(requested).st_rdev==dev,'target changed before destructive write')
-            return deploy_contents(src,fd,sparse_after_trim=sparse_after_trim)
+            digest=deploy_contents(src,fd,sparse_after_trim=sparse_after_trim)
+            require(vt.snapshot_stat(src.fd)==source_snapshot,'source image changed during deployment')
+            return digest
         finally:
             os.close(fd)
+
+
+def deploy_image(args):
+    """Redeploy a completed, offline image without reconstructing its contents."""
+    require(args.force or args.dry_run,'--force is required to deploy an image to a block device')
+    require(not args.yes or args.force,'--yes requires --force')
+    image=Path(args.source).absolute()
+    manager.check_state_dir()
+    vt.offline(image)
+    binding=target_snapshot(args.output)
+    lock=manager.STATE/('.device-restore-'+str(binding[1])+'.lock')
+    with manager.file_lock(lock):
+        require(target_snapshot(args.output)==binding,'target changed')
+        check_offline(binding[0])
+        with RawReader(image) as src:
+            require(src.size==binding[2],'staged image capacity differs from target')
+        report=dict(source=str(image),target=binding[0],bytes=binding[2],
+                    sparse_after_trim=args.sparse_after_trim)
+        if args.dry_run:
+            return dict(report,status='dry-run')
+        digest=deploy(image,args.output,binding,assume_yes=args.yes,
+                      sparse_after_trim=args.sparse_after_trim)
+        return dict(report,status='deployed-image',image_sha256=digest)
 
 
 def restore_device(args):

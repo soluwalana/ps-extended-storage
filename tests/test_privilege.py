@@ -45,5 +45,14 @@ class PrivilegeTests(unittest.TestCase):
             privilege.elevate_if_needed(['backup'])
             execute.assert_called_once_with('/usr/bin/sudo',['/usr/bin/sudo','--','python'],{})
 
+    def test_deploy_image_elevation(self):
+        argv=['deploy-image','--source','/image','--output','/dev/test','--force']
+        with patch.object(privilege.os,'geteuid',return_value=1000), \
+                patch.object(privilege,'sudo_command',return_value=(['/usr/bin/sudo','--','python'],{})) as prepare, \
+                patch.object(privilege.os,'execve') as execute:
+            privilege.elevate_if_needed(argv)
+            prepare.assert_called_once_with(argv)
+            execute.assert_called_once()
+
 if __name__=='__main__':
     unittest.main()

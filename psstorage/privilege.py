@@ -5,7 +5,7 @@ import sys
 
 PRIVILEGED = frozenset(('mount','open','unlock','close','lock','status',
                         'umount','unmount','list','backup','restore',
-                        'bgft-cleanup','template'))
+                        'bgft-cleanup','template','deploy-image'))
 DRIVER_ENV = 'PSSTORAGE_FUSE_BIN'
 
 

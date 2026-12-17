@@ -85,6 +85,22 @@ If skipped regions read back nonzero, the affected chunks are explicitly
 zeroed and the entire device is verified again. Any remaining verification
 failure retains the staging image. Dense deployment remains the default.
 
+If deployment fails after staging has completed, reuse the retained
+`restore.img` rather than rebuilding the volume:
+
+```sh
+psstorage deploy-image --source /path/to/restore.img --output "$DEVICE" --dry-run
+psstorage deploy-image --source /path/to/restore.img --output "$DEVICE" --force
+```
+
+Add `--sparse-after-trim` if the target has already been discarded. This
+command restarts the deployment phase, retains the source image, and requires
+an offline whole disk of exactly the same size. It verifies raw bytes, not
+filesystem completeness: use only a completed image (for example, a restore
+that reached the Deploy or Verify device phase). It does not resume from
+a partial byte offset. Existing confirmation and full-device readback
+checks apply.
+
 ## Read-only and read/write mounting
 
 Read-only (`--ro` or `--read-only`) is the default. The `--rw` (alias `--read-write`) flag enables writes through the loop, dm-crypt and FUSE layers. Use the SonyUFS-capable driver and keep a verified backup before modifying an original drive. It accepts writable image files and offline Linux block devices (physical writes require `--profile ps5`). It rejects images with no write permission bits or existing loop attachments, and block devices that are read-only, mounted or have dependent devices. Physical restore journals live in root-only `/var/lib/psstorage`; image journals remain beside the image. Keep a verified backup before writing a real drive. Do not attach or modify an image concurrently with a writable mount.
